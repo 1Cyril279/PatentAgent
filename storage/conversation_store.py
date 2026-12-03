@@ -580,7 +580,8 @@ class ConversationStore:
         status: str = "completed", error: str = "",
         metadata: dict[str, Any] | None = None,
         error_category: str = "",
-    ) -> None:
+        events: list[dict[str, Any]] | None = None,
+    ) -> list[int]:
         now = _now()
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("PRAGMA foreign_keys=ON")
@@ -605,7 +606,9 @@ class ConversationStore:
                 "UPDATE sessions SET status=?,updated_at=? WHERE id=?",
                 (status, now, session_id),
             )
+            event_ids = [await self._insert_task_event(db, turn_id, event) for event in events or []]
             await db.commit()
+            return event_ids
 
     async def add_message(
         self, session_id: str, turn_id: str | None, role: str,
@@ -757,17 +760,22 @@ class ConversationStore:
                     raise KeyError(turn_id)
         return await self.get_turn(turn_id)
 
-    async def append_task_event(self, turn_id: str, payload: dict[str, Any]) -> int:
+    @staticmethod
+    async def _insert_task_event(db, turn_id: str, payload: dict[str, Any]) -> int:
         clean = dict(payload)
         clean.pop("reasoning_content", None)
+        cursor = await db.execute(
+            "INSERT INTO task_events(turn_id,event_type,payload_json,created_at) "
+            "VALUES(?,?,?,?)",
+            (turn_id, str(clean.get("type", "event")), _json(clean), _now()),
+        )
+        return int(cursor.lastrowid)
+
+    async def append_task_event(self, turn_id: str, payload: dict[str, Any]) -> int:
         async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute(
-                "INSERT INTO task_events(turn_id,event_type,payload_json,created_at) "
-                "VALUES(?,?,?,?)",
-                (turn_id, str(clean.get("type", "event")), _json(clean), _now()),
-            )
+            event_id = await self._insert_task_event(db, turn_id, payload)
             await db.commit()
-            return int(cursor.lastrowid)
+            return event_id
 
     async def list_task_events(
         self, turn_id: str, after_id: int = 0, limit: int = 500,

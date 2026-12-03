@@ -1,5 +1,6 @@
 """Local, deterministic follow-up reviews for annual trends and matrix candidates."""
 from datetime import date
+import json
 import re
 
 import pandas as pd
@@ -153,14 +154,42 @@ def _patterns(entries):
     return patterns
 
 
+def _review_fields(row):
+    fields = {}
+    for field in ("title", "abstract"):
+        preferred = _text(getattr(row, field, ""))
+        if preferred:
+            fields[field] = (preferred, {})
+        column = f"localized_{field}s_json"
+        values = getattr(row, column, None)
+        if isinstance(values, str):
+            try:
+                values = json.loads(values)
+            except ValueError:
+                continue
+        if not isinstance(values, list):
+            continue
+        seen = {preferred}
+        for index, item in enumerate(values):
+            if not isinstance(item, dict):
+                continue
+            value = item.get("text")
+            if isinstance(value, str) and value and value not in seen:
+                fields[f"{column}[{index}].text"] = (value, {
+                    "language": item.get("language", "und"), "index": index,
+                })
+                seen.add(value)
+    return fields
+
+
 def _hits(patterns, fields):
     hits = []
     for term, origin, pattern in patterns:
-        for field, text in fields.items():
+        for field, (text, location) in fields.items():
             match = pattern.search(text)
             if match:
                 start, end = max(0,match.start()-35), min(len(text),match.end()+35)
-                hits.append(dict(term=term, origin=origin, field=field, start=start, end=end, snippet=text[start:end]))
+                hits.append(dict(term=term, origin=origin, field=field, start=start, end=end, snippet=text[start:end], **location))
                 break
     return hits
 
@@ -197,12 +226,12 @@ class GapReview(Tool):
                   for stage in ("original","expanded","classification")]
         families = [set() for _ in rounds]
         total_missing = unique_hits = missing_title = missing_abstract = single_axis_leads = 0
-        frame = storage.get_columns(["patent_number","family_id","title","abstract","ipc","cpc_codes"])
+        frame = storage.get_columns(["patent_number","family_id","title","abstract","localized_titles_json","localized_abstracts_json","ipc","cpc_codes"])
         frame = frame.sort_values("patent_number",kind="stable").drop_duplicates("patent_number")
         for row in frame.itertuples(index=False):
-            fields = {field:_text(getattr(row,field,"")) for field in ("title","abstract")}
-            missing_title += not fields["title"]
-            missing_abstract += not fields["abstract"]
+            fields = _review_fields(row)
+            missing_title += not any(key == "title" or key.startswith("localized_titles_json[") for key in fields)
+            missing_abstract += not any(key == "abstract" or key.startswith("localized_abstracts_json[") for key in fields)
             left, right = [_hits(axis, fields) for axis in patterns]
             matched_codes = [{"scheme":"IPC" if field=="ipc" else "CPC", "code":code}
                              for field, prefix in prefixes.items() for code in _codes(getattr(row,field,""))

@@ -639,12 +639,10 @@ async def agent_chat(req: ChatRequest):
                     event["normalization_mode"] = final_metadata.get(
                         "normalization_mode", "native",
                     )
-                    await repo.finish_turn(
-                        session_id, turn_id, final_text, final_status,
-                        metadata=final_metadata,
-                    )
+                    frames = await _finish_sse(repo, session_id, turn_id, final_text, final_status,
+                                               [event], metadata=final_metadata)
                     terminal_sent = True
-                    yield await _persist_sse(repo, turn_id, event)
+                    yield frames[0]
                 else:
                     yield await _persist_sse(repo, turn_id, event)
             if not terminal_sent:
@@ -658,16 +656,15 @@ async def agent_chat(req: ChatRequest):
                         _server_fallback_summary(step_summaries, "用户取消了本轮分析")
                         if step_summaries else "本轮分析已由用户取消。"
                     )
-                    await repo.finish_turn(
-                        session_id, turn_id, cancelled_text, "cancelled", "用户取消",
-                        metadata={"cancelled": True},
+                    frames = await _finish_sse(
+                        repo, session_id, turn_id, cancelled_text, "cancelled",
+                        [{"type": "done", "session_id": session_id, "turn_id": turn_id,
+                          "final_status": "cancelled", "answer_present": bool(cancelled_text),
+                          "coverage_complete": False}],
+                        error="用户取消", metadata={"cancelled": True},
                     )
             if cancellation_requested:
-                yield await _persist_sse(repo, turn_id, {
-                    "type": "done", "session_id": session_id,
-                    "turn_id": turn_id, "final_status": "cancelled",
-                    "answer_present": bool(cancelled_text), "coverage_complete": False,
-                })
+                yield frames[0]
                 return
             raise
         except Exception as exc:
@@ -676,15 +673,10 @@ async def agent_chat(req: ChatRequest):
                 step_summaries, str(exc),
             )
             status = "partial" if step_summaries else "failed"
-            await repo.finish_turn(
-                session_id, turn_id, fallback, status, str(exc),
-                metadata={"stream_failure": True},
-            )
-            yield await _persist_sse(repo, turn_id, {"type": "error", "message": str(exc),
-                        "recoverable": True, "turn_id": turn_id})
+            events = [{"type": "error", "message": str(exc), "recoverable": True, "turn_id": turn_id}]
             if fallback:
-                yield await _persist_sse(repo, turn_id, {"type": "text", "content": fallback})
-            yield await _persist_sse(repo, turn_id, {
+                events.append({"type": "text", "content": fallback})
+            events.append({
                 "type": "done", "session_id": session_id,
                 "turn_id": turn_id, "final_status": status,
                 "answer_present": bool(fallback), "result_coverage": [],
@@ -692,6 +684,9 @@ async def agent_chat(req: ChatRequest):
                 "reused_execution_ids": [],
                 "answer_format": "markdown", "normalization_mode": "fallback",
             })
+            for frame in await _finish_sse(repo, session_id, turn_id, fallback, status, events,
+                                           error=str(exc), metadata={"stream_failure": True}):
+                yield frame
         finally:
             try:
                 if agent_events is not None:
@@ -796,10 +791,21 @@ async def resynthesize_turn(
     }
 
 
-async def _persist_sse(repo: ConversationStore, turn_id: str, data: dict) -> str:
+def _event_payload(turn_id: str, data: dict) -> dict:
     payload = dict(data)
     payload.setdefault("trace_id", current_trace_id())
     payload.setdefault("task_id", turn_id)
+    return payload
+
+
+async def _finish_sse(repo, session_id, turn_id, text, status, events, **kwargs):
+    payloads = [_event_payload(turn_id, event) for event in events]
+    ids = await repo.finish_turn(session_id, turn_id, text, status, events=payloads, **kwargs)
+    return [_sse(payload, event_id) for payload, event_id in zip(payloads, ids, strict=True)]
+
+
+async def _persist_sse(repo: ConversationStore, turn_id: str, data: dict) -> str:
+    payload = _event_payload(turn_id, data)
     event_id = await repo.append_task_event(turn_id, payload)
     return _sse(payload, event_id)
 

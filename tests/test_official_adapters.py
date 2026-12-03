@@ -221,3 +221,15 @@ def test_data_load_api_accepts_source_format_and_returns_import_report(tmp_path,
     assert status_response.status_code == 200
     assert status_response.json()["model_id"].endswith("MiniLM-L12-v2")
     assert isinstance(status_response.json()["dependency_installed"], bool)
+
+
+def test_google_jsonl_with_utf8_bom_auto_and_explicit(tmp_path):
+    import json
+    from engine.adapters.importer import PatentDatasetImporter
+
+    row = {"publication_number": "US-9999999-A1", "title_localized": [{"language": "en", "text": "Device"}]}
+    (tmp_path / "export.jsonl").write_text("\n" + json.dumps(row) + "\n", encoding="utf-8-sig")
+    for mode in ("auto", "google_patents_jsonl"):
+        records, report, _ = PatentDatasetImporter().import_directory(str(tmp_path), mode)
+        assert [record.patent_number for record in records] == ["US-9999999-A1"]
+        assert report.records_succeeded == 1 and report.records_failed == 0

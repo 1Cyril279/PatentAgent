@@ -85,3 +85,23 @@ def test_empty_structured_scope_returns_no_results():
     assert _searcher().hybrid_search(
         "battery", top_k=10, applicant_filter="Missing Entity",
     ) == []
+
+
+def test_repeated_cpc_search_releases_temporary_store_indexes():
+    import asyncio
+    import gc
+    from tools.search_tool import SearchTool, _get_searcher, _searcher_cache
+
+    store = PatentDataStore(pd.DataFrame([
+        {"patent_number": "P1", "title": "device", "abstract": "device alpha", "cpc_codes": "A01B"},
+        {"patent_number": "P2", "title": "device", "abstract": "device beta", "cpc_codes": "B02C"},
+    ]))
+    original_searcher = _get_searcher(store)
+    gc.collect()
+    before = set(map(id, _searcher_cache))
+    for _ in range(3):
+        result = asyncio.run(SearchTool().run(store, query="device", cpc_filter=["A01B"]))
+        assert [row["patent_number"] for row in result.patents] == ["P1"]
+        gc.collect()
+        assert set(map(id, _searcher_cache)) == before
+    assert _get_searcher(store) is original_searcher
