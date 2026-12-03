@@ -6,7 +6,7 @@ from tools.base import Tool, tool_registry
 from storage.datastore import PatentDataStore
 from models.analysis_results import PatentSearchResult, PatentDetailsResult
 from patent_agent.domain import AlgorithmExecution
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, proxy
 
 
 SYNONYM_GROUPS = [("电池", "battery"), ("固态电池", "solid state battery"), ("石墨烯", "graphene"), ("太阳能", "solar"), ("传感器", "sensor"), ("半导体", "semiconductor")]
@@ -303,7 +303,7 @@ def _get_searcher(storage: PatentDataStore, mode: str = "lexical"):
     )
     searcher = PatentSearcher(
         vector_store=vector_store,
-        patent_store=storage,
+        patent_store=proxy(storage),
     )
 
     # Build or restore the explicit Beta index. The local model itself is
