@@ -1,10 +1,16 @@
+<div align="center">
+
 # PatentAgent
 
-[English](README.en.md)
+**本地专利分析工作台 · 从图表追溯到公开号**
 
-**一个可以从图表查回公开号的本地专利分析工作台。** 导入专利文件，选定数据版本，用 26 个分析工具研究趋势、竞争格局和技术主题。快捷分析可以离线运行；连接语言模型后，也可以用中文提问，在同一会话里查看工具参数、原始证据和报告。
+[![Glama MCP 目录收录 · 工具定义质量评级 A](https://img.shields.io/badge/Glama-TDQS%20A-0F766E?style=for-the-badge&labelColor=172B45)](https://glama.ai/mcp/servers/1Cyril279/PatentAgent)
 
-[快速开始](#快速开始) · [第一次分析](#第一次分析) · [从矩阵找回文献](#从矩阵找回文献) · [工具目录](docs/tool-evidence-matrix.md) · [模型与 MCP](docs/integrations.md)
+[快速开始](#快速开始) · [第一次分析](#第一次分析) · [从矩阵找回文献](#从矩阵找回文献) · [工具目录](docs/tool-evidence-matrix.md) · [模型与 MCP](#模型与-mcp) · [English](README.en.md)
+
+</div>
+
+导入专利文件，选定数据版本，用 26 个分析工具研究趋势、竞争格局和技术主题。快捷分析可以离线运行。连接语言模型后，也可以用中文提问，在同一会话里查看工具参数、原始证据和报告。
 
 ![PatentAgent 工作台内的 IPC 年度热力图。左侧显示已绑定 300 件文献，右侧按年份和 IPC 部列出标注次数。](docs/images/ipc-workspace.png)
 
@@ -83,6 +89,8 @@ bash start.sh
 自己的文件识别失败时，可以手动指定来源格式。支持的内容签名、清单校验、字段覆盖和在线渠道状态见[数据源能力矩阵](docs/data-source-capabilities.md)。
 
 ## 模型与 MCP
+
+PatentAgent 已收录于 [Glama MCP 目录](https://glama.ai/mcp/servers/1Cyril279/PatentAgent)。2026 年 11 月 30 日，Glama 对 26 个 MCP 工具进行评估，给出的[工具定义质量（TDQS）](https://tdqs.dev/)综合评级为 **A**。
 
 快捷工具适合已知分析问题。若要让 Agent 选择工具，在「设置」新增供应商配置，填写模型和端点，选择「保存并连接」。例如，绑定三条演示记录后提问「按申请日统计申请数，按年分组」，然后核对实际工具参数。使用远程供应商时，问题和用于回答的工具结果会经该服务处理；凭据保存在后端进程内存，重启后重新输入。
 

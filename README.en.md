@@ -1,10 +1,16 @@
+<div align="center">
+
 # PatentAgent
 
-[简体中文](README.md)
+**A local patent analysis workbench · Trace charts back to individual publications**
 
-**A local patent analysis workbench that lets you trace charts back to individual publications.** Import patent files, bind a dataset version to a session, and use 26 tools to study trends, competitors, and technology topics. Run analyses offline with Quick tools, or connect a language model to ask questions in natural language. The session records the tool parameters, supporting evidence, and results used in reports.
+[![Listed on Glama · MCP Tool Definition Quality Score A](https://img.shields.io/badge/Glama-TDQS%20A-0F766E?style=for-the-badge&labelColor=172B45)](https://glama.ai/mcp/servers/1Cyril279/PatentAgent)
 
-[Quick start](#quick-start) · [First analysis](#first-analysis) · [Review a zero in the matrix](#review-a-zero-in-the-matrix) · [Tool catalog](docs/tool-evidence-matrix.md) · [Models and MCP](#models-and-mcp)
+[Quick start](#quick-start) · [First analysis](#first-analysis) · [Review a zero in the matrix](#review-a-zero-in-the-matrix) · [Tool catalog](docs/tool-evidence-matrix.md) · [Models and MCP](#models-and-mcp) · [简体中文](README.md)
+
+</div>
+
+Import patent files, bind a dataset version to a session, and use 26 tools to study trends, competitors, and technology topics. Run analyses offline with Quick tools, or connect a language model to ask questions in natural language. The session records the tool parameters, supporting evidence, and results used in reports.
 
 ![PatentAgent workbench with a bound dataset of 300 records and an annual IPC heatmap showing assignment counts by section.](docs/images/ipc-workspace.png)
 
@@ -85,6 +91,8 @@ In search results, patent details, and chart evidence, supported publication num
 If automatic detection fails, choose the source format manually. The source matrix documents file signatures, manifest checks, field coverage, and the status of online acquisition. [Data source matrix](docs/data-source-capabilities.md)
 
 ## Models and MCP
+
+The [Glama MCP directory](https://glama.ai/mcp/servers/1Cyril279/PatentAgent) lists PatentAgent with a [Tool Definition Quality Score (TDQS)](https://tdqs.dev/) of **A** across 26 MCP tools, assessed on November 30, 2026.
 
 To let the agent choose tools based on a question, add a provider in **Settings**, enter the model and endpoint, then select **Save and connect**. With the trend sample bound, ask *Count applications by filing year* and check the actual tool parameters. A remote provider processes the question and the tool results used to answer it. Credentials stay in backend process memory and need to be entered again after a restart.
 
