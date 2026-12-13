@@ -1,6 +1,6 @@
 """patent_mcp/ — MCP (Model Context Protocol) server for PatentAgent.
 
-Exposes all 15 PatentAgent analysis tools as MCP tools, accessible by
+Exposes 26 registry tools plus comparison and report export as MCP tools, accessible by
 MCP-compatible clients such as Claude Code, VS Code, and Cursor.
 
 Transport modes:
@@ -8,6 +8,7 @@ Transport modes:
   - HTTP:   python mcp_http_server.py
 
 Environment variables:
+  MCP_HISTORY_DIR       — private stdio history directory (default: disabled)
   MCP_INPUT_DIR         — patent data directory (default: ./my_patents)
   MCP_STORE_CACHE_TTL   — seconds before re-reading from disk (default: 300)
   MCP_LOG_LEVEL         — logging level (default: INFO)

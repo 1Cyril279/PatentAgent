@@ -5,15 +5,18 @@ listing and execution. Supports stdio transport (Claude Code, VS Code)
 and HTTP transport (remote clients).
 """
 
+from contextlib import asynccontextmanager, closing
 import json
 import hmac
 import ipaddress
 import logging
 import sys
 
+from jsonschema import Draft202012Validator
 from mcp.server import Server  # noqa: E402 — this is the MCP SDK, not our package
 from mcp.server.stdio import stdio_server
 from mcp.types import (
+    CallToolResult,
     TextContent,
     Prompt,
     PromptArgument,
@@ -39,19 +42,29 @@ logger.propagate = False
 #  Server factory
 # ═══════════════════════════════════════════════════════════════════
 
-def create_server(config):
+def create_server(config, *, local_stdio=False):
     """Build and wire up the MCP Server with all PatentAgent tool handlers."""
+    from patent_mcp.comparison import COMPARE, compare_patents
+    from patent_mcp.history import EXPORT, export_report, open_history, save_record
+
+    @asynccontextmanager
+    async def lifespan(server):
+        directory = config.history_dir if local_stdio else ""
+        with closing(open_history(config.input_dir, directory)) as records:
+            yield records
+
     store_manager = MCPDataStoreManager(config)
     server = Server(
         name="patent-agent",
+        lifespan=lifespan,
         version="3.1.0",
         instructions=(
             "PatentAgent exposes its runtime patent-analysis tool registry over MCP. "
-            "data (Web of Science / Derwent format). Load patent data by setting "
+            "Load patent data by setting "
             "MCP_INPUT_DIR to the directory containing .txt patent export files. "
             "Each analysis tool performs statistical computation and returns "
             "structured results. Charts are returned as embedded HTML resources "
-            "where applicable."
+            "where applicable. Use the record_id in the final text block to export reports."
         ),
     )
 
@@ -61,62 +74,73 @@ def create_server(config):
     # ═════════════════════════════════════════════════════════════
     #  tools/list
     # ═════════════════════════════════════════════════════════════
+    definitions = {tool.name: tool_to_mcp_tool(tool) for tool in tool_registry.list_tools()}
+    definitions.update({COMPARE.name: COMPARE, EXPORT.name: EXPORT})
+    validators = {name: Draft202012Validator(tool.inputSchema) for name, tool in definitions.items()}
+
     @server.list_tools()
     async def handle_list_tools():
-        tools = [tool_to_mcp_tool(t) for t in tool_registry.list_tools()]
-        logger.info("tools/list: returning %d tools", len(tools))
-        return tools
+        return list(definitions.values())
 
-    # ═════════════════════════════════════════════════════════════
-    #  tools/call
-    # ═════════════════════════════════════════════════════════════
+    def error(message):
+        return CallToolResult(isError=True, content=[TextContent(type="text", text=message)])
+
     @server.call_tool(validate_input=False)
     async def handle_call_tool(name: str, arguments: dict):
+        if name not in definitions:
+            return error("Unknown tool. Call tools/list for available tools.")
         logger.info("tools/call: name=%s", name)
+        records = server.request_context.lifespan_context
+        tool = None if name in (COMPARE.name, EXPORT.name) else tool_registry.get_tool(name)
+        params = coerce_args(tool, arguments) if tool else arguments
+        if len(json.dumps(params, ensure_ascii=False)) > 32_000:
+            return error("参数过大，请缩小输入范围。")
+        issue = next(validators[name].iter_errors(params), None)
+        if issue:
+            path = ".".join(map(str, issue.absolute_path)) or "arguments"
+            return error(f"{name}: {path} 不符合 {issue.validator} 约束，请核对 tools/list 中的参数和示例。")
+        if name == EXPORT.name:
+            try:
+                return export_report(records, **params)
+            except ValueError as exc:
+                return error(str(exc))
 
-        # Resolve tool
-        try:
-            tool = tool_registry.get_tool(name)
-        except KeyError:
-            available = tool_registry.get_all_names()
-            return [TextContent(
-                type="text",
-                text=(
-                    f"Unknown tool: '{name}'.\n\n"
-                    f"Available tools:\n  " + "\n  ".join(available)
-                ),
-            )]
-
-        # Load data
         try:
             store = await store_manager.get_store()
         except Exception as exc:
             logger.error("Failed to load data store: %s", type(exc).__name__)
-            return [TextContent(
-                type="text",
-                text=f"Error: Cannot load patent data. {exc}\n"
-                     f"Check that MCP_INPUT_DIR points to a directory with .txt patent files.",
-            )]
+            return error("Cannot load patent data. Check MCP_INPUT_DIR and the source format.")
 
-        # Coerce argument types
-        params = coerce_args(tool, arguments)
-
-        # Execute tool
         try:
-            result = await tool.run(store, **params)
+            if tool:
+                result = await tool.run(store, **params)
+                limits = tool.evidence_record.get("prohibited_claims", [])
+            else:
+                result = await compare_patents(store, **params)
+                limits = result.unsupported_conclusions
+        except PermissionError:
+            return error("操作需要 Agent 单独审批，MCP 不能授权写入。")
+        except ValueError as exc:
+            # The tool's quality gates explain why a valid call cannot run.
+            return error(f"{name}: {str(exc)[:400]}")
         except Exception as exc:
             logger.error("Tool %s failed: %s", name, type(exc).__name__)
-            return [TextContent(
-                type="text",
-                text=f"Error executing '{name}': {exc}",
-            )]
+            return error(f"{name}: 执行失败，请核对数据覆盖率和参数。")
 
-        # Convert result to MCP content
-        return result_to_mcp_content(result, config.max_items_in_result)
+        content = result_to_mcp_content(result, config.max_items_in_result)
+        effective = {
+            key: spec["default"] for key, spec in definitions[name].inputSchema["properties"].items()
+            if "default" in spec
+        }
+        effective.update(params)
+        summary = getattr(result, "summary", "") or (
+            f"返回 {len(result)} 件文献详情" if isinstance(result, list) else "详见结构化结果"
+        )
+        content.append(save_record(
+            records, name, effective, store.snapshot(), content[0].text, limits, summary,
+        ))
+        return content
 
-    # ═════════════════════════════════════════════════════════════
-    #  prompts/list (common analysis templates)
-    # ═════════════════════════════════════════════════════════════
     @server.list_prompts()
     async def handle_list_prompts():
         return [
@@ -191,7 +215,7 @@ def create_server(config):
 
 async def run_stdio(config):
     """Run the MCP server over stdio transport (for Claude Code, VS Code, etc.)."""
-    server, store_manager = create_server(config)
+    server, store_manager = create_server(config, local_stdio=True)
     logger.info("Starting PatentAgent MCP server via stdio")
 
     async with stdio_server() as (read_stream, write_stream):
@@ -206,7 +230,7 @@ async def run_stdio(config):
 
 async def run_http(config):
     """Run the MCP server over HTTP transport (for remote clients)."""
-    from mcp.server.streamable_http import streamable_http_server
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
     if not _is_loopback_bind(config.http_host) and not config.auth_token:
         raise RuntimeError(
@@ -214,26 +238,30 @@ async def run_http(config):
         )
 
     server, store_manager = create_server(config)
-    init_opts = server.create_initialization_options()
+    manager = StreamableHTTPSessionManager(
+        app=server, stateless=False, json_response=True, session_idle_timeout=1800,
+    )
 
     logger.info(
         "Starting PatentAgent MCP server via HTTP on %s:%d",
         config.http_host, config.http_port,
     )
 
-    app = streamable_http_server(server, init_opts)
+    app = manager.handle_request
     if config.auth_token:
         app = _BearerAuthMiddleware(app, config.auth_token)
     # Use uvicorn to serve the ASGI app
     import uvicorn
     uvicorn_config = uvicorn.Config(
         app,
+        lifespan="off",
         host=config.http_host,
         port=config.http_port,
         log_level=config.log_level.lower(),
     )
     uvicorn_server = uvicorn.Server(uvicorn_config)
-    await uvicorn_server.serve()
+    async with manager.run():
+        await uvicorn_server.serve()
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -3,12 +3,15 @@
 Three key functions:
   1. tool_to_mcp_tool()     — PatentAgent Tool → mcp.types.Tool
   2. result_to_mcp_content() — AnalysisResult → list[ContentBlock]
-  3. mcp_args_to_params()   — MCP arguments dict → type-coerced **params
+  3. coerce_args()   — MCP arguments dict → type-coerced **params
 """
 
 import json
 import logging
 import numbers
+import re
+
+from patent_mcp.catalog import schema_and_hint
 from typing import Any
 
 from models.analysis_results import AnalysisResult
@@ -47,22 +50,17 @@ def tool_to_mcp_tool(tool) -> MCPTool:
         raise ImportError("mcp package not installed. Run: pip install mcp")
 
     evidence = tool.evidence_record
+    schema, hint = schema_and_hint(tool)
+    description = tool.description if tool.name != "monitor_patent_changes" else "检查既有监测基线与当前数据的差异。"
     return MCPTool(
         name=tool.name,
         description=(
-            f"{tool.description}\n方法: {tool.methodology}\n"
+            f"{description}\n{hint}\n方法: {tool.methodology}\n"
             f"算法: {evidence.get('algorithm_id')} v{evidence.get('version')}\n"
             f"证据等级: {evidence.get('evidence_type')}\n"
             f"禁止结论: {', '.join(evidence.get('prohibited_claims', [])) or '无'}"
         ),
-        inputSchema={
-            "type": "object",
-            "properties": tool.parameters,
-            "required": [
-                k for k, v in tool.parameters.items()
-                if isinstance(v, dict) and v.get("required", False)
-            ],
-        },
+        inputSchema=schema,
     )
 
 
@@ -181,43 +179,14 @@ def coerce_args(tool, arguments: dict) -> dict:
     MCP clients may send numbers as strings (e.g. year_start: "2020").
     This looks at the tool's parameter JSON Schema and coerces types.
     """
-    coerced: dict = {}
-    for key, raw_value in arguments.items():
-        param_schema = tool.parameters.get(key, {})
-        expected_type = param_schema.get("type", "string") if isinstance(param_schema, dict) else "string"
-
-        try:
-            coerced[key] = _coerce_value(raw_value, expected_type)
-        except (ValueError, TypeError):
-            logger.warning(
-                "Cannot coerce parameter %s=%r to %s, passing as-is",
-                key, raw_value, expected_type,
-            )
-            coerced[key] = raw_value
-
+    properties = tool.effective_parameters
+    coerced = dict(arguments)
+    for key, value in arguments.items():
+        if not isinstance(value, str):
+            continue
+        expected = properties.get(key, {}).get("type")
+        if expected == "integer" and re.fullmatch(r"[+-]?[0-9]{1,18}", value.strip()):
+            coerced[key] = int(value)
+        elif expected == "array" and properties[key].get("items", {}).get("type") == "string":
+            coerced[key] = [v.strip() for v in re.split(r"[,;]", value) if v.strip()]
     return coerced
-
-
-def _coerce_value(value: Any, target_type: str) -> Any:
-    if target_type == "integer":
-        if isinstance(value, bool):
-            return int(value)
-        if isinstance(value, (int, float)):
-            return int(value)
-        if isinstance(value, str):
-            return int(value)
-    if target_type == "number":
-        if isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, str):
-            return float(value)
-    if target_type == "array":
-        if isinstance(value, list):
-            return value
-        if isinstance(value, str):
-            import re
-            return [v.strip() for v in re.split(r'[,;]', value) if v.strip()]
-        return [value]
-    if target_type == "string":
-        return str(value)
-    return value

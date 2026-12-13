@@ -13,10 +13,12 @@ class MCPServerConfig:
     http_host: str = "127.0.0.1"
     auth_token: str = ""
     max_items_in_result: int = 50
+    history_dir: str = ""
 
     @classmethod
     def from_env(cls) -> "MCPServerConfig":
         return cls(
+            history_dir=os.getenv("MCP_HISTORY_DIR", ""),
             input_dir=os.getenv("MCP_INPUT_DIR", "./my_patents"),
             store_cache_ttl=int(os.getenv("MCP_STORE_CACHE_TTL", "300")),
             log_level=os.getenv("MCP_LOG_LEVEL", "INFO"),
