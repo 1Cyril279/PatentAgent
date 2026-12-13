@@ -114,3 +114,46 @@ def test_explicit_rebind_stales_evidence_and_persistent_report(tmp_path):
         assert "导师演示报告" in html.text
         assert "总体呈上升趋势" in html.text
         assert "analyze_patent_trend" in html.text
+
+
+def test_reports_bind_each_execution_to_its_recorded_version_and_render_claims(tmp_path):
+    app, container = _app(tmp_path)
+    repo = container.conversation_store
+
+    async def seed():
+        for version in ("archived-A", "archived-B", "current-C"):
+            await repo.upsert_dataset_snapshot({
+                "dataset_id": "dataset-" + version, "version_id": version,
+                "content_hash": version, "import_report": {"license": "license-" + version},
+            })
+        session = await repo.create_session(dataset_version_id="current-C")
+        sid = session["id"]
+        old = await repo.start_turn(sid, "old", dataset_version_id="archived-A")
+        await repo.record_execution(sid, old, "first", "structured", {}, "completed", {
+            "data": [{"patent_number": "P1", "claims": [{"claim_number": 7, "elements": [
+                {"element_number": 2, "text": "unit <a> & detail"}]}]}],
+        }, provenance={"dataset_version_id": "archived-B"})
+        await repo.record_execution(sid, old, "second", "raw", {}, "completed", {
+            "patents": [{"patent_number": "P2", "raw_claims": [{"language": "zh", "text": "原文 <器件>"}]}],
+        })
+        await repo.start_turn(sid, "legacy", dataset_version_id="")
+        empty = await repo.create_session(dataset_version_id="current-C")
+        return sid, old, empty["id"]
+
+    sid, old, empty = asyncio.run(seed())
+    with TestClient(app) as client:
+        def render(session_id, **options):
+            result = client.post("/api/reports", json={"session_id": session_id, "title": "报告", **options})
+            assert result.status_code == 200
+            return client.get(result.json()["report"]["download_url"]).text
+
+        html = render(sid, turn_id=old)
+        assert "current-C" not in html and "legacy" not in html
+        structured = html.split("工具证据 · structured")[1].split("工具证据 · raw")[0]
+        assert "license-archived-B" in structured and "license-archived-A" not in structured
+        assert "权利要求 7" in structured and "要素 2" in structured
+        assert "unit &lt;a&gt; &amp; detail" in structured
+        assert "license-archived-A" in html and "原文 &lt;器件&gt;" in html
+        all_turns = render(sid)
+        assert "legacy" in all_turns and "数据版本: 未记录" in all_turns and "current-C" not in all_turns
+        assert "current-C" in render(empty)

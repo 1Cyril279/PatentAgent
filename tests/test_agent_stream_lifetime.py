@@ -187,3 +187,76 @@ def test_actual_first_body_user_cancel_and_send_error_converges_to_cancelled(tmp
         assert detail["turns"][0]["status"]=="cancelled"
         assert detail["session"]["status"]=="cancelled"
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_replay_drains_terminal_pages_and_resumes_after_exact_id(tmp_path, monkeypatch):
+    from patent_agent.api.routes.tasks import get_task_events
+    from patent_agent.application.tasks import TaskService
+    _, container, _, _ = await setup(tmp_path, monkeypatch)
+    repo = container.conversation_store
+    container.task_service = TaskService(repo)
+    turn = await repo.start_turn("bound-A", "replay")
+    events = [{"type": "text", "content": str(i)} for i in range(503)] + [{"type": "done"}]
+    frames = await server._finish_sse(repo, "bound-A", turn, "complete", "completed", events)
+    assert all('"task_id":' in frame and '"trace_id":' in frame for frame in frames)
+    for offset in (0, 499, 503, 504):
+        cursor = frames[offset - 1].splitlines()[0].split()[1] if offset else "0"
+        response = await get_task_events(turn, cursor, container)
+        assert [chunk async for chunk in response.body_iterator] == frames[offset:]
+
+
+@pytest.mark.parametrize("status", ["waiting_approval", "awaiting_clarification"])
+@pytest.mark.asyncio
+async def test_replay_waits_for_live_question_and_exits_old_wait_without_done(tmp_path, monkeypatch, status):
+    from patent_agent.api.routes.tasks import get_task_events
+    from patent_agent.application.tasks import TaskService
+    _, container, _, _ = await setup(tmp_path, monkeypatch)
+    repo = container.conversation_store
+    container.task_service = TaskService(repo)
+    turn = await repo.start_turn("bound-A", "question")
+    await repo.update_turn(turn, status=status)
+    old_question = await repo.append_task_event(turn, {"type": "clarification"})
+    response = await get_task_events(turn, str(old_question), container)
+    assert [chunk async for chunk in response.body_iterator] == []
+    container.active_generation_turns.add(turn)
+    response = await get_task_events(turn, str(old_question), container)
+    polled = asyncio.Event()
+    original = container.task_service.events_after
+
+    async def observed(*args):
+        result = await original(*args)
+        if not result:
+            polled.set()
+        return result
+
+    monkeypatch.setattr(container.task_service, "events_after", observed)
+    pending = asyncio.create_task(anext(response.body_iterator))
+    await asyncio.wait_for(polled.wait(), 2)
+    assert not pending.done()
+    frames = await server._finish_sse(repo, "bound-A", turn, "question", status, [{"type": "done"}])
+    container.active_generation_turns.remove(turn)
+    assert await asyncio.wait_for(pending, 2) == frames[0]
+    assert [chunk async for chunk in response.body_iterator] == []
+
+
+@pytest.mark.asyncio
+async def test_terminal_event_failure_rolls_back_turn_messages_and_event_prefix(tmp_path, monkeypatch):
+    _, container, _, _ = await setup(tmp_path, monkeypatch)
+    repo = container.conversation_store
+    turn = await repo.start_turn("bound-A", "test")
+    original = repo._insert_task_event
+
+    async def fail_on_done(db, turn_id, event):
+        if event["type"] == "done":
+            raise RuntimeError("synthetic storage failure")
+        return await original(db, turn_id, event)
+
+    monkeypatch.setattr(repo, "_insert_task_event", fail_on_done)
+    with pytest.raises(RuntimeError, match="synthetic storage failure"):
+        await server._finish_sse(repo, "bound-A", turn, "error", "failed",
+                                 [{"type": "error"}, {"type": "done"}])
+    assert (await repo.get_turn(turn))["status"] == "queued"
+    assert not await repo.list_task_events(turn)
+    detail = await repo.get_session_detail("bound-A")
+    assert not any(m["turn_id"] == turn and m["role"] == "assistant" for m in detail["messages"])

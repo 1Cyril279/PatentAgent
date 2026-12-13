@@ -51,11 +51,19 @@ async def get_task_events(
     async def replay():
         cursor = after_id
         while True:
-            for stored in await service.events_after(turn_id, cursor):
-                cursor = int(stored["id"])
-                yield _sse(stored.get("payload", {}), cursor)
             current = await service.get(turn_id)
-            if current.get("status") in service.TERMINAL:
+            status = current.get("status")
+            finished = status in service.TERMINAL or (
+                status in {"awaiting_clarification", "waiting_approval"}
+                and turn_id not in container.active_generation_turns
+            )
+            page = await service.events_after(turn_id, cursor)
+            if page:
+                for stored in page:
+                    cursor = int(stored["id"])
+                    yield _sse(stored.get("payload", {}), cursor)
+                continue
+            if finished:
                 break
             await asyncio.sleep(0.25)
 

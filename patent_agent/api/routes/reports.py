@@ -43,7 +43,14 @@ def _structured_preview(result: dict) -> str | None:
         if claims:
             raw_claims += "<details><summary>" + escape(str(row.get("patent_number", ""))) + " · " + escape(str(row.get("claims_structure_status", "unknown"))) + " · " + escape(str(row.get("claims_source", "unknown"))) + "</summary>"
             for claim in claims:
-                raw_claims += "<p>" + escape(str(claim.get("language", "und"))) + " · " + escape(str(claim.get("text", ""))) + "</p>"
+                if not isinstance(claim, dict):
+                    continue
+                number = claim.get("claim_number", claim.get("number"))
+                label = f"权利要求 {number} · " if number is not None else ""
+                raw_claims += "<p>" + escape(label + str(claim.get("language", "und"))) + " · " + escape(str(claim.get("text", ""))) + "</p>"
+                for element in claim.get("elements") or []:
+                    if isinstance(element, dict):
+                        raw_claims += "<p>" + escape(f"要素 {element.get('element_number', '')} · {element.get('text', '')}") + "</p>"
             raw_claims += "</details>"
     return (
         raw_claims + '<div class="structured-preview"><table><thead><tr>' + header +
@@ -82,42 +89,57 @@ async def create_report(
         detail = await repo.get_session_detail(req.session_id)
     except KeyError as exc:
         raise HTTPException(404, "会话不存在") from exc
-    session = detail["session"]
-    version = None
-    if session.get("dataset_version_id"):
-        version = await repo.get_dataset_version(session["dataset_version_id"])
     generator = ReportGenerator()
-    dataset_name = version.get("name") if version else "未绑定数据集"
-    dataset_meta = [
-        f"会话 ID: {req.session_id}",
-        f"数据集: {dataset_name}",
-        f"数据版本: {session.get('dataset_version_id') or '未记录'}",
-    ]
-    if version:
-        dataset_meta.extend([
-            f"记录数: {version.get('record_count', 0)}",
-            f"数据适配器: {version.get('adapter', 'unknown')}",
-            f"内容哈希: {version.get('content_hash', '')}",
-        ])
-    generator.add_section("报告与数据范围", "\n".join(dataset_meta))
-
     selected_turns = [
         turn for turn in detail.get("turns", [])
         if not req.turn_id or turn.get("id") == req.turn_id
     ]
     if req.turn_id and not selected_turns:
         raise HTTPException(404, "会话中不存在指定轮次")
-    executions = detail.get("tool_executions", [])
+    executions_by_turn = {}
+    for execution in detail.get("tool_executions", []):
+        executions_by_turn.setdefault(execution.get("turn_id"), []).append(execution)
+
+    def source_version(execution, turn_version):
+        return ((execution.get("provenance") or {}).get("dataset_version_id")
+                or ((execution.get("result") or {}).get("provenance") or {}).get("dataset_version_id")
+                or turn_version)
+
+    version_ids = {}
     for turn in selected_turns:
+        turn_version = turn.get("dataset_version_id")
+        if turn_version or not executions_by_turn.get(turn["id"]):
+            version_ids[turn_version] = None
+        for execution in executions_by_turn.get(turn["id"], []):
+            version_ids[source_version(execution, turn_version)] = None
+
+    if not selected_turns:
+        version_ids[detail["session"].get("dataset_version_id")] = None
+    dataset_meta = [f"会话 ID: {req.session_id}"]
+    for version_id in version_ids:
+        version = await repo.get_dataset_version(version_id) if version_id else None
+        version_ids[version_id] = version
+        dataset_meta.append(f"数据版本: {version_id or '未记录'}")
+        if version:
+            dataset_meta.extend([
+                f"数据集: {version.get('name', '')}",
+                f"记录数: {version.get('record_count', 0)}",
+                f"数据适配器: {version.get('adapter', 'unknown')}",
+                f"内容哈希: {version.get('content_hash', '')}",
+            ])
+    generator.add_section("报告与数据范围", "\n".join(dataset_meta))
+    for turn in selected_turns:
+        generator.add_section("分析轮次", f"轮次 ID: {turn['id']}\n数据版本: {turn.get('dataset_version_id') or '未记录'}")
         if turn.get("user_message"):
             generator.add_section("用户问题", turn["user_message"])
         if turn.get("final_text"):
             generator.add_section("Agent 综合结论", turn["final_text"])
-        for execution in executions:
-            if execution.get("turn_id") != turn.get("id"):
-                continue
+        for execution in executions_by_turn.get(turn["id"], []):
+            version_id = source_version(execution, turn.get("dataset_version_id"))
+            version = version_ids[version_id]
             result = execution.get("result") or {}
             lines = [
+                f"数据版本: {version_id or '未记录'}",
                 f"状态: {execution.get('status', '')}",
                 f"参数: {execution.get('parameters', {})}",
                 f"耗时: {execution.get('duration_ms', 0)} ms",

@@ -27,7 +27,7 @@ class GooglePatentsExportAdapter(PatentAdapter):
         if not filepath.lower().endswith((".jsonl", ".ndjson")):
             return False
         try:
-            with open(filepath, "r", encoding="utf-8") as handle:
+            with open(filepath, "r", encoding="utf-8-sig") as handle:
                 first = next((line for line in handle if line.strip()), "")
             payload = json.loads(first)
             return "publication_number" in payload and any(

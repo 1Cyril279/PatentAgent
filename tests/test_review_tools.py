@@ -126,3 +126,34 @@ async def test_review_http_binds_scope_and_refuses_wrong_session_version_pair_ha
         assert (await run("audit_trend_robustness",{},**proof)).status_code==409
         store.get_all().loc[0,"title"]="changed"
         assert (await run("search_gap_counterevidence",{"technology":"textile","effect":"separator"},**mp)).status_code==409
+
+
+@pytest.mark.asyncio
+async def test_gap_review_reads_decoded_localized_title_and_abstract():
+    import json
+    title = "合成样本的近红外模块"
+    abstract = "用途为分选测试样品"
+    store = PatentDataStore(pd.DataFrame([{
+        "patent_number": "P1", "title": "Device", "abstract": "",
+        "localized_titles_json": json.dumps([
+            {"language": "en", "text": "Device"}, {"language": "zh", "text": title},
+            {"language": "zh", "text": title},
+        ]),
+        "localized_abstracts_json": json.dumps([{"language": "zh", "text": abstract}]),
+    }, {
+        "patent_number": "P2", "title": "普通装置", "abstract": "",
+        "localized_titles_json": "legacy-invalid",
+    }]))
+    result = await tool_registry.get_tool("search_gap_counterevidence").run(
+        store, technology="近红外", effect="分选",
+    )
+    assert result.unique_hits == 1 and result.missing_abstract == 1
+    candidate, = result.data[0]["candidates"]
+    for key, column, index, text in [
+        ("technology_hits", "localized_titles_json", 1, title),
+        ("effect_hits", "localized_abstracts_json", 0, abstract),
+    ]:
+        hit, = candidate[key]
+        assert hit["field"] == f"{column}[{index}].text"
+        assert (hit["language"], hit["index"]) == ("zh", index)
+        assert text[hit["start"]:hit["end"]] == hit["snippet"]
