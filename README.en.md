@@ -18,10 +18,14 @@ Import patent files, bind a dataset version to a session, and use 26 tools to st
 
 ## Quick start
 
+[Download V3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.2) · [Archive verification commands](docs/development/reliability-and-release.md#校验与升级) · [Changelog](CHANGELOG.md)
+
+Before upgrading, stop the services and back up the data directory and SQLite session database. Reinstall dependencies as shown below.
+
 Install **Python 3.11–3.13, uv, Node.js 22.x (22.13 or later) or 20.x (20.19 or later), npm, Bash, and curl**. Initial setup needs access to package registries. If you downloaded a source archive, skip the clone step and run the second block from the extracted project root.
 
 ```bash
-git clone https://github.com/iStoryOfSpring/PatentAgent.git
+git clone https://github.com/1Cyril279/PatentAgent.git
 cd PatentAgent
 ```
 
@@ -96,13 +100,13 @@ The [Glama MCP directory](https://glama.ai/mcp/servers/1Cyril279/PatentAgent) li
 
 To let the agent choose tools based on a question, add a provider in **Settings**, enter the model and endpoint, then select **Save and connect**. With the trend sample bound, ask *Count applications by filing year* and check the actual tool parameters. A remote provider processes the question and the tool results used to answer it. Credentials stay in backend process memory and need to be entered again after a restart.
 
-MCP clients can use the same tools. From the project root, start the stdio server with the bundled sample dataset.
+V3.2 exposes **28 MCP tools**. Alongside the 26 tools shared with the web interface and agent, clients can [compare patents and export session reports](docs/mcp-quality.md). The November assessment predates these two additions. From the project root, start the stdio server with the bundled sample dataset.
 
 ```bash
 MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py
 ```
 
-The server waits for a client to communicate over standard input and output. The integration guide covers desktop client configuration, HTTP limitations, dataset directories, and starting the frontend and API separately. [Configuration and integration guide](docs/integrations.md)
+The server waits for a client to communicate over standard input and output. The integration guide covers desktop client configuration, HTTP setup and authentication, dataset directories, and starting the frontend and API separately. [Configuration and integration guide](docs/integrations.md)
 
 ## Troubleshooting
 
@@ -133,4 +137,4 @@ python3 scripts/check_doc_links.py
 
 PatentAgent is developed by Wu Jinhong and Chen Siyu and released under the [GNU Affero General Public License v3](LICENSE). Contact the project at `2507380208@wtu.edu.cn`.
 
-PatentAgent began with PatentSmelter and retains the original MIT notice for reused parser code. IPAgent-OS inspired the independently implemented publication lookup. [PatentSmelter](https://github.com/iStoryOfSpring/PatentSmelter) · [PatentSmelter MIT notice](https://github.com/iStoryOfSpring/PatentAgent/blob/main/LICENSE-PatentSmelter.md) · [IPAgent-OS](https://github.com/iStoryOfSpring/IPAgent-OS)
+PatentAgent began with PatentSmelter and retains the original MIT notice for reused parser code. IPAgent-OS inspired the independently implemented publication lookup. [PatentSmelter](https://github.com/iStoryOfSpring/PatentSmelter) · [PatentSmelter MIT notice](https://github.com/1Cyril279/PatentAgent/blob/main/LICENSE-PatentSmelter.md) · [IPAgent-OS](https://github.com/iStoryOfSpring/IPAgent-OS)

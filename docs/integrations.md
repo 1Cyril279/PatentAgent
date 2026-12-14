@@ -44,11 +44,17 @@ MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py
 }
 ```
 
-使用 VS Code 项目配置时，文件位置为 `.vscode/mcp.json`，顶层键为 `servers`，在 `patent-agent` 内加上 `"type": "stdio"`。复用上面的命令、参数与输入目录。工具逐项列在[证据矩阵](tool-evidence-matrix.md)，结果包含本次统计方法、数据质量和警告。
+使用 VS Code 项目配置时，文件位置为 `.vscode/mcp.json`，顶层键为 `servers`，在 `patent-agent` 内加上 `"type": "stdio"`。复用上面的命令、参数与输入目录。[证据矩阵](tool-evidence-matrix.md)列出共享的 26 个工具。V3.2 的 MCP 还提供 `compare_patents` 和 `export_analysis_report`，共 28 个工具。参阅[比较、报告和本地历史](mcp-quality.md)。
 
-### MCP HTTP 入口的当前状态
+### MCP HTTP
 
-在应用提交 `0bcc172` 与锁定的 Python MCP SDK `1.28.1` 上，启动 `mcp_http_server.py` 会在监听端口前报 `ImportError: cannot import name 'streamable_http_server'`。当前可复现的 MCP 接入方式为上面的 stdio。浏览器使用 FastAPI 的 REST 与 SSE，独立于这个 HTTP 传输入口。
+使用独立端口，避免与默认占用 8000 端口的 Web 后端冲突。
+
+```bash
+MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_http_server.py --host 127.0.0.1 --port 8001
+```
+
+将客户端的 Streamable HTTP 地址设为 `http://127.0.0.1:8001/mcp`，调用 `get_dataset_summary` 核对样例。HTTP 会话空闲 30 分钟后释放，不使用 `MCP_HISTORY_DIR`。绑定非回环地址必须设置 `MCP_AUTH_TOKEN`，并使用受信网络和加密传输。配置令牌后，客户端须发送 `Authorization: Bearer <token>`。浏览器使用的 FastAPI REST 与 SSE 独立运行。
 
 ## 分别启动前后端
 

@@ -18,10 +18,14 @@
 
 ## 快速开始
 
+[下载 V3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.2) · [校验并解压应用包](docs/development/reliability-and-release.md#校验与升级) · [更新日志](CHANGELOG.md)
+
+从旧版升级时，先停止服务，备份数据目录和 SQLite 会话库，再按下方命令重新安装依赖。
+
 准备 **Python 3.11–3.13、uv、Node.js 22.x（至少 22.13）或 20.x（至少 20.19）、npm、Bash 和 curl**。首次安装需要访问软件包源。以下命令适用于 Bash 环境，已下载源码包的用户从解压后的项目根目录执行第二段即可。
 
 ```bash
-git clone https://github.com/iStoryOfSpring/PatentAgent.git
+git clone https://github.com/1Cyril279/PatentAgent.git
 cd PatentAgent
 ```
 
@@ -94,13 +98,13 @@ PatentAgent 已收录于 [Glama MCP 目录](https://glama.ai/mcp/servers/1Cyril2
 
 快捷工具适合已知分析问题。若要让 Agent 选择工具，在「设置」新增供应商配置，填写模型和端点，选择「保存并连接」。例如，绑定三条演示记录后提问「按申请日统计申请数，按年分组」，然后核对实际工具参数。使用远程供应商时，问题和用于回答的工具结果会经该服务处理；凭据保存在后端进程内存，重启后重新输入。
 
-外部客户端也可通过 MCP 使用这些工具。stdio 模式可从项目根目录直接对仓库样例启动：
+V3.2 的 MCP 提供 **28 个工具**，包括 Web 和 Agent 共用的 26 个工具，以及新增的[专利比较和会话报告导出](docs/mcp-quality.md)。上述历史评级未覆盖这两个新增工具。stdio 模式可从项目根目录直接对仓库样例启动：
 
 ```bash
 MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py
 ```
 
-stdio 进程等待客户端通过标准输入输出通信。桌面客户端配置、HTTP 入口的已知限制、数据目录和分开启动前后端的命令见[配置与集成指南](docs/integrations.md)。
+stdio 进程等待客户端通过标准输入输出通信。桌面客户端配置、HTTP 启动和鉴权、数据目录和分开启动前后端的命令见[配置与集成指南](docs/integrations.md)。
 
 ## 常见问题
 

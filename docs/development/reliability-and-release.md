@@ -11,6 +11,18 @@
 | 启动器 | 从脚本位置定位 uv 环境。健康接口含 `application=PatentAgent` 和 `status=ok`，前端严格绑定端口。两端在 30 秒内就绪才显示地址 | 目录外启动、正常流程、端口占用、依赖缺失、子进程退出 |
 | 发布 | 在干净检出构建一次。解压同一个压缩包后运行服务与 Chromium 验收 | 网络隔离在应用回环地址，使用临时数据库和合成样例，失败保留诊断 |
 
+## 校验与升级
+
+在空目录中创建 `release/` 子目录，将 [V3.2 发布页](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.2)的 `PatentAgent-V3.2.tar.gz` 和 `PatentAgent-V3.2.sha256` 都保存到该子目录。校验文件记录的路径含 `release/`，请在其父目录执行以下命令。
+
+```bash
+shasum -a 256 -c release/PatentAgent-V3.2.sha256 &&
+  tar -xzf release/PatentAgent-V3.2.tar.gz &&
+  cd PatentAgent
+```
+
+校验失败时停止安装。升级前停止旧服务并备份数据目录和 SQLite 会话库（默认 `.patentagent/sessions.db`）。在新目录按[快速开始](../../README.md#快速开始)安装依赖，核对[数据与会话路径](../integrations.md)，先用备份副本检查数据版本绑定和报告。
+
 ## 导入中断处理
 
 上传先记录 `queued`，进入 `parsing` 后存储目标版本意向，然后发布。已有版本的原始导入归属保留；后续导入任务各自保存实际版本 ID。启动恢复只检查仍在队列或解析中的任务。

@@ -151,7 +151,7 @@ async def lifespan(fastapi_app: FastAPI):
 
 
 app = FastAPI(
-    title="PatentAgent API", version="3.1",
+    title="PatentAgent API", version="3.2",
     description="可追溯的专利分析、流式 Agent 对话与报告导出",
     lifespan=lifespan,
 )
@@ -853,7 +853,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     factory-created app does not share the singleton's mutable runtime state.
     """
     candidate = FastAPI(
-        title="PatentAgent API", version="3.1",
+        title="PatentAgent API", version="3.2",
         description="可追溯的专利分析、流式 Agent 对话与报告导出",
         lifespan=lifespan,
     )
