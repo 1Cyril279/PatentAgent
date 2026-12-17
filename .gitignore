@@ -74,3 +74,7 @@ data/chroma_db/
 # Local offline browser acceptance artifacts
 frontend/test-results/
 frontend/offline-service.log
+
+# Local software copyright application materials
+/PatentAgent双人申请_原图版_V3.2/
+/PatentAgent双人申请_原图版_V3.2.zip
