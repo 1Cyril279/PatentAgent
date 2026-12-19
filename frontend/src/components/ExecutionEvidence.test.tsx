@@ -52,7 +52,7 @@ it.each(["resolve", "reject"])("ignores a late %s after selecting another year",
   }));
   render(<ExecutionEvidence executionId="exec1" bins={["2018", "2019"]}/>);
   fireEvent.click(screen.getByText("查看此分组证据"));
-  fireEvent.change(screen.getByLabelText("Evidence bin"), {target: {value: "2019"}});
+  fireEvent.change(screen.getByLabelText("证据分组"), {target: {value: "2019"}});
   await act(async () => finish());
   expect(screen.queryByText(/USAPP1/)).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();

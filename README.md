@@ -18,7 +18,7 @@
 
 ## 快速开始
 
-[下载 V3.3](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3) · [校验并解压应用包](docs/development/reliability-and-release.md#校验与升级) · [更新日志](CHANGELOG.md)
+[下载 V3.3.1](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.1) · [校验并解压应用包](docs/development/reliability-and-release.md#校验与升级) · [更新日志](CHANGELOG.md)
 
 从旧版升级时，先停止服务，备份数据目录和 SQLite 会话库，再按下方命令重新安装依赖。
 
@@ -83,7 +83,7 @@ bash start.sh
 
 在「数据集」或「设置」展开「专利数据源管理」，可以配置在线来源、测试样本、创建按号补全或批量任务、查看调用费用并发布数据集。默认不向外部接口发请求。详见[操作与部署说明](docs/data-source-hub.md)和[分阶段开发方案](docs/patent-data-integration-development.md)。
 
-![V3.3 本机数据检索预览。检索 demonstration，地区 US，最多 100 条，单次执行。](docs/images/source-hub.png)
+![V3.3.1 本机数据检索预览。检索 demonstration，地区 US，最多 100 条，单次执行。](docs/images/source-hub.png)
 
 | 来源 | 使用方式 | 范围 |
 |---|---|---|
@@ -102,7 +102,7 @@ PatentAgent 已收录于 [Glama MCP 目录](https://glama.ai/mcp/servers/1Cyril2
 
 快捷工具适合已知分析问题。若要让 Agent 选择工具，在「设置」新增供应商配置，填写模型和端点，选择「保存并连接」。例如，绑定三条演示记录后提问「按申请日统计申请数，按年分组」，然后核对实际工具参数。使用远程供应商时，问题和用于回答的工具结果会经该服务处理；凭据保存在后端进程内存，重启后重新输入。
 
-V3.3 的 MCP 提供 **28 个工具**，包括 Web 和 Agent 共用的 26 个工具，以及新增的[专利比较和会话报告导出](docs/mcp-quality.md)。上述历史评级未覆盖这两个新增工具。stdio 模式可从项目根目录直接对仓库样例启动：
+V3.3.1 的 MCP 提供 **28 个工具**，包括 Web 和 Agent 共用的 26 个工具，以及新增的[专利比较和会话报告导出](docs/mcp-quality.md)。上述历史评级未覆盖这两个新增工具。stdio 模式可从项目根目录直接对仓库样例启动：
 
 ```bash
 MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py

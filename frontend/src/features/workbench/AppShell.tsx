@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, Database, FileText, Github, Menu, MessageSquare, Settings, Sparkles, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 
@@ -23,6 +23,22 @@ export function AppShell({
 }: AppShellProps) {
   const [showContext, setShowContext] = useState(false);
   const { locale, setLocale, t } = useI18n();
+  const opener=useRef<HTMLButtonElement>(null);
+  const drawer=useRef<HTMLDialogElement>(null);
+  useEffect(()=>{
+    if (!showContext) return;
+    const dialog=drawer.current;
+    dialog?.showModal?.();
+    const desktop=window.matchMedia?.("(min-width: 1024px)");
+    const close=()=>{ if(desktop?.matches) setShowContext(false); };
+    desktop?.addEventListener("change",close);
+    return ()=>{
+      desktop?.removeEventListener("change",close);
+      dialog?.close?.();
+      opener.current?.focus();
+    };
+  },[showContext]);
+  useEffect(()=>setShowContext(false),[route]);
   const nav = [
     { id: "chat" as const, label: t("nav.chat"), icon: MessageSquare },
     { id: "datasets" as const, label: t("nav.datasets"), icon: Database },
@@ -58,7 +74,7 @@ export function AppShell({
         <div className="flex min-w-0 flex-1 flex-col">
           <header className="h-14 shrink-0 border-b border-slate-200 bg-white px-4 md:px-6 flex items-center justify-between gap-4">
             <div className="flex min-w-0 flex-1 items-center gap-2">
-              {context && <button onClick={() => setShowContext(true)} className="shrink-0 rounded-lg border border-slate-200 p-2 text-slate-500 lg:hidden" aria-label={t("status.openContext")}><Menu className="h-4 w-4" /></button>}
+              {context && <button ref={opener} onClick={() => setShowContext(true)} className="shrink-0 rounded-lg border border-slate-200 p-2 text-slate-500 lg:hidden" aria-label={t("status.openContext")}><Menu className="h-4 w-4" /></button>}
               <div className="min-w-0">
               <div className="truncate font-semibold text-slate-800">{t("app.title")}</div>
               <div className="truncate text-[11px] text-slate-400">{t("app.subtitle")}</div>
@@ -84,7 +100,7 @@ export function AppShell({
             </div>
           </header>
           {error && <div className="flex justify-between gap-3 border-b border-rose-200 bg-rose-50 px-5 py-2 text-sm text-rose-700"><span className="min-w-0 break-words">{error}</span><button onClick={onDismissError} aria-label={t("errors.dismiss")} className="shrink-0">×</button></div>}
-          <main className="min-h-0 flex-1 overflow-hidden">{children}</main>
+          <main className="min-h-0 flex-1 overflow-hidden flex flex-col [&>*]:min-h-0 [&>[role=status]]:shrink-0">{children}</main>
           <footer className="shrink-0 border-t border-slate-200 bg-white px-4 py-2 text-center text-[11px] text-slate-400">
             <a
               href="https://github.com/iStoryOfSpring/PatentAgent"
@@ -99,7 +115,7 @@ export function AppShell({
           </footer>
         </div>
       </div>
-      {context && showContext && <div className="fixed inset-0 z-50 flex bg-slate-950/40 lg:hidden" role="dialog" aria-modal="true" aria-label={t("status.contextOverlay")}><div className="relative h-full w-[min(86vw,320px)] overflow-y-auto bg-white shadow-2xl"><button onClick={() => setShowContext(false)} className="absolute right-3 top-3 z-10 rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500" aria-label={t("status.closeContext")}><X className="h-4 w-4" /></button>{context}</div><button className="flex-1" aria-label={t("status.contextOverlay")} onClick={() => setShowContext(false)} /></div>}
+      {context && showContext && <dialog ref={drawer} onCancel={()=>setShowContext(false)} onClick={e=>{if ((e.target as HTMLElement).closest("[data-session]")) setShowContext(false);}} className="fixed inset-0 m-0 p-0 w-screen h-screen max-h-none max-w-none z-50 flex bg-slate-950/40 lg:hidden" role="dialog" aria-modal="true" aria-label={t("status.contextOverlay")}><div className="relative h-full w-[min(86vw,320px)] overflow-y-auto bg-white shadow-2xl"><button onClick={() => setShowContext(false)} className="absolute right-3 top-3 z-10 rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500" aria-label={t("status.closeContext")}><X className="h-4 w-4" /></button>{context}</div><button className="flex-1" aria-label={t("status.contextOverlay")} onClick={() => setShowContext(false)} /></dialog>}
     </div>
   );
 }

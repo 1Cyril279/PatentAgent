@@ -66,7 +66,7 @@ export function ToolStepCard({ step, onRetry, onReview }: { step: ToolStep; onRe
       )}
       {expanded && (step.result || step.chart_html) && (
         <Suspense fallback={<div className="p-6 text-xs text-slate-500">{t("tool.loadingVisualization")}</div>}>
-          <VisualizationPanel result={step.result} chartHtml={step.chart_html} toolName={step.tool} executionId={step.execution_id} onReview={onReview}/>
+          <VisualizationPanel result={step.result} chartHtml={step.chart_html} toolName={step.tool} executionId={step.stale ? undefined : step.execution_id} onReview={step.stale ? undefined : onReview}/>
         </Suspense>
       )}
       {expanded && step.error && (

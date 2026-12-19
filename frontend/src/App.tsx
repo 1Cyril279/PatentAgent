@@ -3,7 +3,7 @@ import { useState, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Database, Download, Send,
-  Loader2,
+  Square,
   Plus, MessageSquare, Pencil, Trash2,
 } from "lucide-react";
 import { MessageBubble } from "./components/MessageBubble";
@@ -68,12 +68,12 @@ export default function App() {
   const datasetsQuery = useDatasetsQuery();
   const capabilitiesQuery = useCapabilitiesQuery(sessionQueriesEnabled, activeSessionId || undefined);
 
-  const dataSummary = !summaryQuery.isError && !summaryQuery.isFetching ? summaryQuery.data || null : null;
-  const availableTools = !toolsQuery.isError && !toolsQuery.isFetching ? toolsQuery.data?.tools || [] : [];
+  const dataSummary = !summaryQuery.isError ? summaryQuery.data || null : null;
+  const availableTools = !toolsQuery.isError ? toolsQuery.data?.tools || [] : [];
   const providerProfiles = profilesQuery.data?.profiles || [];
   const sessions = sessionsQuery.data?.sessions || [];
   const datasets = datasetsQuery.data?.datasets || [];
-  const capabilities = !capabilitiesQuery.isError && !capabilitiesQuery.isFetching ? capabilitiesQuery.data?.capabilities || [] : [];
+  const capabilities = !capabilitiesQuery.isError ? capabilitiesQuery.data?.capabilities || [] : [];
   const backendOnline = healthQuery.isError ? false : healthQuery.data ? true : null;
   const llmConfigured = Boolean(healthQuery.data?.agent_configured);
   const connectedProfileId = healthQuery.data?.connected_profile?.id || "";
@@ -107,8 +107,18 @@ export default function App() {
       content: "",
     },
   ]);
-  const [inputText, setInputText] = useState("");
-  const [lastUserQuery, setLastUserQuery] = useState("");
+  const [drafts, setDrafts] = useState<Record<string,string>>({});
+  const inputText = drafts[activeSessionId] || "";
+  const setInputText = (value: string) => setDrafts(prev => ({...prev, [activeSessionId]: value}));
+  const lastUserQuery = [...messages].reverse().find(m => m.role === "user")?.content;
+  const [switching, setSwitching] = useState(true);
+  const [mutating, setMutating] = useState(false);
+  const [failedSession, setFailedSession] = useState("");
+  const [notice, setNotice] = useState("");
+  const [toolFailure, setToolFailure] = useState<{name:string; params:Record<string,unknown>; error:string}>();
+  const recovery = useRef<AbortController | null>(null);
+  const currentId = useRef("");
+  const en = locale === "en-US";
   const [isStreaming, setIsStreaming] = useState(false);
   const [pendingClarificationTurnId, setPendingClarificationTurnId] = useState<string | undefined>();
   const [responseMode, setResponseMode] = useState<"detailed" | "concise">("detailed");
@@ -119,10 +129,19 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const onPopState = () => setRoute(routeFromPath(window.location.pathname));
+    const onPopState = () => {
+      const next = routeFromPath(location.pathname);
+      setRoute(next);
+      const target = next === "chat" ? location.pathname.split("/")[2] : "";
+      if (mutating || isStreaming || quickToolLoading || !target || target === "new") {
+        if (next === "chat" && currentId.current) history.replaceState({}, "", "/chat/" + currentId.current);
+        return;
+      }
+      if (target !== currentId.current || switching) void handleSwitchSession(target, true);
+    };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+  });
 
   const navigate = (next: WorkbenchRoute) => {
     const path = next === "chat" ? `/chat/${activeSessionId || "new"}` : `/${next}`;
@@ -144,7 +163,11 @@ export default function App() {
         const listed = (await fetchSessions()).sessions;
         const pathSession = window.location.pathname.startsWith("/chat/")
           ? decodeURIComponent(window.location.pathname.slice("/chat/".length)) : "";
-        let selected = (pathSession !== "new" ? pathSession : "") || localStorage.getItem("patentagent_session_id") || "";
+        let selected = pathSession === "new" ? "" : pathSession;
+        if (!selected) {
+          try { selected = localStorage.getItem("patentagent_session_id") || ""; }
+          catch { /* The first listed session is the fallback. */ }
+        }
         let available = listed;
         if (!available.some(item => item.id === selected)) {
           if (available.length) selected = available[0].id;
@@ -155,19 +178,9 @@ export default function App() {
           }
         }
         queryClient.setQueryData(sessionKeys.all, { sessions: available });
-        setActiveSessionId(selected);
-        if (routeFromPath(window.location.pathname) === "chat") {
-          window.history.replaceState({}, "", `/chat/${selected}`);
-        }
-        localStorage.setItem("patentagent_session_id", selected);
-        const detail = await fetchSession(selected);
-        const restored = messagesFromSession(detail);
-        if (restored.length) {
-          setMessages(restored);
-          setPendingClarificationTurnId([...restored].reverse().find(message => message.clarification)?.clarification?.turnId);
-        }
+        await handleSwitchSession(selected);
       } catch (e) {
-        setError({ key: "errors.sessionInit", params: { message: (e as Error).message } });
+        setSwitching(false); setFailedSession("init"); setError({ key: "errors.sessionInit", params: { message: (e as Error).message } });
       }
     };
     initializeSessions();
@@ -191,54 +204,82 @@ export default function App() {
     return profileResult.profiles;
   };
 
-  const handleSwitchSession = async (sessionId: string) => {
-    if (isStreaming || quickToolLoading || sessionId === activeSessionId) return;
-    const requestId = ++sessionSwitchRequestRef.current;
-    setActiveSessionId(sessionId);
-    const detail = await fetchSession(sessionId);
-    if (requestId !== sessionSwitchRequestRef.current) return;
-    localStorage.setItem("patentagent_session_id", sessionId);
-    if (route === "chat") window.history.replaceState({}, "", `/chat/${sessionId}`);
+  const sessionBusy = switching || mutating || isStreaming || Boolean(quickToolLoading);
+  const restore = (detail: Awaited<ReturnType<typeof fetchSession>>, id: string) => {
     const restored = messagesFromSession(detail);
-    setPendingClarificationTurnId([...restored].reverse().find(message => message.clarification)?.clarification?.turnId);
-    setMessages(restored.length ? restored : [{
-      id: "welcome-" + sessionId, role: "assistant",
-      // The renderer localizes this stable welcome identity at render time.
-      content: "",
-    }]);
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: datasetKeys.summary }),
-      queryClient.invalidateQueries({ queryKey: toolKeys.all }),
-      queryClient.invalidateQueries({ queryKey: ["capabilities"] }),
-    ]);
+    setPendingClarificationTurnId([...restored].reverse().find(m => m.clarification)?.clarification?.turnId);
+    setMessages(restored.length ? restored : [{id:"welcome-" + id, role:"assistant", content:""}]);
   };
 
-  const handleNewSession = async () => {
-    if (isStreaming || quickToolLoading) return;
-    const currentVersion = healthQuery.data?.dataset_snapshot?.version_id;
-    const created = await createSession(t("session.newNumber", { number: sessions.length + 1 }), currentVersion);
+  async function handleSwitchSession(id: string, fromHistory = false) {
+    if (isStreaming || quickToolLoading || (!fromHistory && id === currentId.current)) return;
+    const request = ++sessionSwitchRequestRef.current;
+    recovery.current?.abort();
+    setSwitching(true);
+    setError(null);
+    setFailedSession("");
+    try {
+      const detail = await fetchSession(id);
+      if (request !== sessionSwitchRequestRef.current) return;
+      currentId.current = id;
+      setActiveSessionId(id);
+      restore(detail, id);
+      setToolFailure(undefined);
+      setNotice("");
+      setShowQuickToolChatPrompt(false);
+      try { localStorage.setItem("patentagent_session_id", id); } catch { /* storage unavailable */ }
+    } catch (e) {
+      if (request !== sessionSwitchRequestRef.current) return;
+      setFailedSession(id);
+      setError({raw:String(e)});
+    } finally {
+      if (request === sessionSwitchRequestRef.current) {
+        if (routeFromPath(location.pathname) === "chat" && currentId.current)
+          history.replaceState({}, "", "/chat/" + currentId.current);
+        setSwitching(false);
+      }
+    }
+  }
+
+  async function mutateSession(action: () => Promise<void>) {
+    if (sessionBusy) return;
+    setMutating(true);
+    try { await action(); }
+    catch (e) { setError({raw:String(e)}); }
+    finally { setMutating(false); }
+  }
+
+  const handleNewSession = () => mutateSession(async () => {
+    const created = await createSession(t("session.newNumber", { number: sessions.length + 1 }), healthQuery.data?.dataset_snapshot?.version_id);
     await refreshSessionList();
     await handleSwitchSession(created.id);
-  };
+  });
 
-  const handleRenameSession = async (session: SessionSummary) => {
+  const handleRenameSession = (session: SessionSummary) => mutateSession(async () => {
     const name = window.prompt(t("session.renamePrompt"), session.name);
     if (!name?.trim()) return;
     await renameSession(session.id, name.trim());
     await refreshSessionList();
-  };
+  });
 
-  const handleDeleteSession = async (session: SessionSummary) => {
+  const handleDeleteSession = (session: SessionSummary) => mutateSession(async () => {
     if (!window.confirm(t("session.deleteConfirm", { name: session.name }))) return;
     await deleteSession(session.id);
-    const remaining = (await fetchSessions()).sessions;
-    queryClient.setQueryData(sessionKeys.all, { sessions: remaining });
-    if (session.id === activeSessionId) {
-      const next = remaining[0] || await createSession(t("session.new"));
+    setDrafts(prev => { const copy={...prev}; delete copy[session.id]; return copy; });
+    if (session.id === currentId.current) {
+      currentId.current = "";
+      setActiveSessionId("");
+      setMessages([]);
+      recovery.current?.abort();
+    }
+    const remaining = await fetchSessions();
+    queryClient.setQueryData(sessionKeys.all, remaining);
+    if (!currentId.current) {
+      const next = remaining.sessions[0] || await createSession(t("session.new"));
       await refreshSessionList();
       await handleSwitchSession(next.id);
     }
-  };
+  });
 
   // ── LLM config ──
   const selectedProfile = providerProfiles.find(profile => profile.selected)
@@ -260,15 +301,18 @@ export default function App() {
 
   // ── Quick tool ──
   const handleQuickTool = async (toolName: string, params: Record<string, unknown> = {}) => {
+    if (sessionBusy) return;
+    if (!activeSessionId || summaryQuery.isPending) {
+      setError({key:"errors.sessionInitializing"});
+      return;
+    }
     if (!dataSummary) {
       setError({ key: "errors.dataRequired" });
       return;
     }
-    if (!activeSessionId) {
-      setError({ key: "errors.sessionInitializing" });
-      return;
-    }
     setError(null);
+    setToolFailure(undefined);
+    setNotice("");
     setQuickToolLoading(toolName);
     try {
       const result = await runTool(toolName, params, activeSessionId || undefined);
@@ -283,6 +327,7 @@ export default function App() {
         contentParams: result.summary ? undefined : { tool: toolName },
         steps: [step],
       }]);
+      if (route === "capabilities" && skipQuickToolChatPrompt) setNotice(en ? "Tool completed" : "工具执行完成");
       if (route === "capabilities" && !skipQuickToolChatPrompt) {
         setShowQuickToolChatPrompt(true);
       }
@@ -290,6 +335,7 @@ export default function App() {
     } catch (e) {
       console.error("[PatentAgent] Quick tool failed:", toolName, e);
       const message = (e as Error).message;
+      setToolFailure({name:toolName,params,error:message});
       setMessages(prev => [...prev, {
         id: `qt-error-${Date.now()}`, role: "system", content: "",
         steps: [{ id: `qt-error-step-${Date.now()}`, tool: toolName,
@@ -320,6 +366,11 @@ export default function App() {
     const text = (textOverride ?? inputText).trim();
     if (!text) return;
 
+    if (sessionBusy) return;
+    if (!activeSessionId || summaryQuery.isPending) {
+      setError({key:"errors.sessionInitializing"});
+      return;
+    }
     if (!dataSummary) {
       setError({ key: "errors.dataRequired" });
       return;
@@ -328,14 +379,10 @@ export default function App() {
       setError({ key: "errors.llmRequired" });
       return;
     }
-    if (!activeSessionId) {
-      setError({ key: "errors.sessionInitializing" });
-      return;
-    }
-    if (isStreaming) return;
 
-    setInputText("");
-    setLastUserQuery(text);
+    if (textOverride === undefined) setInputText("");
+    recovery.current?.abort();
+    ++sessionSwitchRequestRef.current;
     setError(null);
     setIsStreaming(true);
 
@@ -532,14 +579,21 @@ export default function App() {
         activeAgentMessageIdRef.current = null;
         const recoverTurnId = activeTurnIdRef.current;
         if (recoverTurnId) {
+          const generation = sessionSwitchRequestRef.current;
+          const valid = () => generation === sessionSwitchRequestRef.current && activeSessionId === currentId.current;
+          const recover = async () => {
+            const detail = await fetchSession(activeSessionId);
+            if (valid()) restore(detail, activeSessionId);
+          };
           void fetchTask(recoverTurnId).then(task => {
+            if (!valid()) return;
             if (["completed", "partial", "failed", "cancelled", "interrupted"].includes(task.status)) {
-              return fetchSession(activeSessionId).then(detail => setMessages(messagesFromSession(detail)));
+              return recover();
             }
-            streamTaskEvents(recoverTurnId, stored => {
+            recovery.current = streamTaskEvents(recoverTurnId, stored => {
               const payload = stored.payload;
               if ("type" in payload && payload.type === "done") {
-                void fetchSession(activeSessionId).then(detail => setMessages(messagesFromSession(detail)));
+                if (valid()) void recover().catch(e => valid() && setError({raw:String(e)}));
               }
             });
           }).catch(() => undefined);
@@ -572,7 +626,7 @@ export default function App() {
   };
 
   const handleResynthesize = async (turnId: string) => {
-    if (!activeSessionId || !llmConfigured) return;
+    if (!activeSessionId || !llmConfigured || sessionBusy) return;
     try {
       const result = await resynthesizeTurn(activeSessionId, turnId, responseMode);
       setMessages(prev => prev.map(message => message.turnId === turnId && message.role === "assistant" ? {
@@ -606,7 +660,14 @@ export default function App() {
   });
   const hasUserConversation = messages.some(message => message.role === "user");
 
-  const refreshDatasetState = async () => {
+  const refreshDatasetState = async (rebound = false) => {
+    if (rebound) {
+      recovery.current?.abort();
+      ++sessionSwitchRequestRef.current;
+      setToolFailure(undefined);
+      setNotice("");
+      setMessages(prev=>prev.map(m=>({...m,steps:m.steps?.map(step=>({...step,stale:true}))})));
+    }
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: datasetKeys.all }),
       queryClient.invalidateQueries({ queryKey: datasetKeys.summary }),
@@ -615,8 +676,14 @@ export default function App() {
       queryClient.invalidateQueries({ queryKey: ["capabilities"] }),
       queryClient.invalidateQueries({ queryKey: providerKeys.health }),
     ]);
-    if (activeSessionId) {
-      const detail = await fetchSession(activeSessionId);
+    if (rebound && activeSessionId === currentId.current) {
+      const generation = sessionSwitchRequestRef.current;
+      const detail = await fetchSession(activeSessionId).catch(error=>{
+        setFailedSession(activeSessionId);
+        throw error;
+      });
+      if (generation !== sessionSwitchRequestRef.current) return;
+      restore(detail, activeSessionId);
       queryClient.setQueryData(sessionKeys.detail(activeSessionId), detail);
     }
   };
@@ -629,8 +696,8 @@ export default function App() {
   const sessionContext = route === "chat" ? (
     <div className="flex h-full flex-col">
       <div className="border-b border-slate-100 p-4">
-        <div className="mb-3 flex items-center justify-between"><h2 className="flex items-center gap-2 text-sm font-bold text-slate-800"><MessageSquare className="h-4 w-4 text-blue-500" />{t("chat.session")}</h2><button onClick={handleNewSession} disabled={isStreaming} className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:text-blue-600" aria-label={t("session.new")}><Plus className="h-4 w-4" /></button></div>
-        <div className="space-y-1">{sessions.map(session => <div key={session.id} className={`group flex items-center gap-1 rounded-xl border px-2 py-2.5 ${session.id === activeSessionId ? "border-blue-200 bg-blue-50" : "border-transparent hover:bg-slate-50"}`}><button onClick={() => handleSwitchSession(session.id)} disabled={isStreaming || Boolean(quickToolLoading)} className="min-w-0 flex-1 text-left"><div className="truncate text-xs font-medium text-slate-700">{session.name}</div><div className="mt-0.5 text-[10px] text-slate-400">{t("session.turns", { count: session.turn_count || 0 })} · {session.dataset_version_id ? t("session.bound") : t("session.unbound")}</div></button><button onClick={() => handleRenameSession(session)} className="p-1 text-slate-400 opacity-0 group-hover:opacity-100" aria-label={t("settings.edit")}><Pencil className="h-3 w-3" /></button><button onClick={() => handleDeleteSession(session)} className="p-1 text-slate-400 opacity-0 hover:text-rose-600 group-hover:opacity-100" aria-label={t("tool.delete")}><Trash2 className="h-3 w-3" /></button></div>)}</div>
+        <div className="mb-3 flex items-center justify-between"><h2 className="flex items-center gap-2 text-sm font-bold text-slate-800"><MessageSquare className="h-4 w-4 text-blue-500" />{t("chat.session")}</h2><button data-session onClick={handleNewSession} disabled={sessionBusy} className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:text-blue-600" aria-label={t("session.new")}><Plus className="h-4 w-4" /></button></div>
+        <div className="space-y-1">{sessions.map(session => <div key={session.id} className={`group flex items-center gap-1 rounded-xl border px-2 py-2.5 ${session.id === activeSessionId ? "border-blue-200 bg-blue-50" : "border-transparent hover:bg-slate-50"}`}><button data-session onClick={() => handleSwitchSession(session.id)} disabled={sessionBusy} className="min-w-0 flex-1 text-left"><div className="truncate text-xs font-medium text-slate-700">{session.name}</div><div className="mt-0.5 text-[10px] text-slate-400">{t("session.turns", { count: session.turn_count || 0 })} · {session.dataset_version_id ? t("session.bound") : t("session.unbound")}</div></button><button disabled={sessionBusy} onClick={() => handleRenameSession(session)} className="p-1 text-slate-400 session-action" aria-label={t("settings.edit") + " " + session.name}><Pencil className="h-3 w-3" /></button><button disabled={sessionBusy} onClick={() => handleDeleteSession(session)} className="p-1 text-slate-400 session-action hover:text-rose-600" aria-label={t("tool.delete") + " " + session.name}><Trash2 className="h-3 w-3" /></button></div>)}</div>
       </div>
       <div className="p-4"><div className="rounded-2xl border border-slate-200 bg-slate-50 p-4"><div className="flex items-center gap-2 text-xs font-semibold text-slate-700"><Database className="h-4 w-4 text-blue-500" />{t("chat.currentData")}</div><div className="mt-2 truncate text-sm font-semibold text-slate-800">{activeDataset?.name || t("chat.defaultDataset")}</div><div className="mt-1 text-[11px] text-slate-500">{dataSummary ? t("chat.dataSummary", { count: dataSummary.total_patents.toLocaleString(), start: dataSummary.year_range[0], end: dataSummary.year_range[1] }) : t("chat.dataNotLoaded")}</div><button onClick={() => navigate("datasets")} className="mt-3 w-full rounded-lg border border-slate-200 bg-white py-2 text-xs text-blue-700">{t("chat.manageDatasets")}</button></div></div>
     </div>
@@ -641,6 +708,13 @@ export default function App() {
       datasetLabel={activeDataset?.name || (dataSummary ? t("chat.patentCount", { count: dataSummary.total_patents.toLocaleString() }) : "")}
       llmLabel={connectedSnapshot?.name || selectedProfile?.name || ""} taskRunning={isStreaming}
       error={renderAppError(error, locale, t)} onDismissError={() => setError(null)} context={sessionContext}>
+      {(switching || summaryQuery.isFetching) && <div role="status" className="px-4 text-xs">{en ? "Updating…" : "正在更新…"}</div>}
+      {failedSession && <button disabled={sessionBusy} className="p-2 text-blue-700" onClick={() => failedSession === "init" ? location.reload() : handleSwitchSession(failedSession,true)}>{en ? "Retry loading session" : "重新加载会话"}</button>}
+      {route === "capabilities" && (toolFailure || notice) && <div role="status" className="p-2 space-x-4">
+        {toolFailure ? localizeErrorMessage(toolFailure.error,locale) : notice}
+        {toolFailure && <button className="text-blue-700" onClick={() => handleQuickTool(toolFailure.name,toolFailure.params)}>{en ? "Retry" : "重试"}</button>}
+        <button className="text-blue-700" onClick={handleReturnToChat}>{en ? "View in chat" : "回到聊天页面"}</button>
+      </div>}
       {route === "chat" && <section className="flex h-full min-w-0 flex-col bg-slate-50">
         <div className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8">
           <div className="mx-auto max-w-[1120px] space-y-4 pb-8">
@@ -650,13 +724,13 @@ export default function App() {
           </div>
         </div>
         <div className="shrink-0 border-t border-slate-200 bg-white/95 px-4 pb-4 pt-3 backdrop-blur-md md:px-8">
-          <div className="mx-auto max-w-[860px]"><div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400"><span className="min-w-0 truncate">{t("chat.dataVersion", { dataset: activeDataset?.name || t("chat.defaultDataset"), version: activeVersionId ? activeVersionId.slice(-8) : t("chat.unbound") })}</span><button onClick={() => navigate("capabilities")} className="shrink-0 text-blue-600">{t("chat.viewAllCapabilities")}</button></div><div className="flex items-end gap-2 rounded-2xl border border-slate-200 bg-white p-2 pl-4 shadow-[0_2px_12px_rgba(0,0,0,0.06)] focus-within:border-blue-300"><textarea value={inputText} onChange={event => setInputText(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); handleSendMessage(); } }} placeholder={backendOnline === false ? t("chat.placeholder.backendOffline") : !llmConfigured ? t("chat.placeholder.llmMissing") : !dataSummary ? t("chat.placeholder.datasetMissing") : t("chat.placeholder.input")} className="max-h-32 min-h-[44px] w-full min-w-0 resize-none bg-transparent py-3 text-sm text-slate-700 focus:outline-none" disabled={isStreaming || backendOnline === false} rows={1} />{isStreaming ? <button onClick={handleStopStreaming} aria-label={t("chat.analysisStopped")} className="mb-1 shrink-0 rounded-xl bg-rose-500 p-2.5 text-white"><Loader2 className="h-4 w-4 animate-spin" /></button> : <button onClick={() => handleSendMessage()} aria-label={t("chat.send")} disabled={!inputText.trim() || !activeSessionId} className="mb-1 shrink-0 rounded-xl bg-blue-600 p-2.5 text-white disabled:opacity-40"><Send className="h-4 w-4" /></button>}</div><div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[10px] text-slate-400"><button onClick={() => setResponseMode(responseMode === "detailed" ? "concise" : "detailed")} className="rounded border border-slate-200 px-2 py-1">{t("chat.responseMode", { mode: responseMode === "detailed" ? t("chat.detailed") : t("chat.concise") })}</button>{lastUserQuery && !isStreaming && <button onClick={() => handleSendMessage(lastUserQuery)} className="rounded border border-slate-200 px-2 py-1">{t("chat.retryLast")}</button>}<button onClick={() => navigate("reports")} className="flex items-center gap-1 rounded border border-slate-200 px-2 py-1"><Download className="h-3 w-3" />{t("chat.report")}</button></div></div>
+          <div className="mx-auto max-w-[860px]"><div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400"><span className="min-w-0 truncate">{t("chat.dataVersion", { dataset: activeDataset?.name || t("chat.defaultDataset"), version: activeVersionId ? activeVersionId.slice(-8) : t("chat.unbound") })}</span><button onClick={() => navigate("capabilities")} className="shrink-0 text-blue-600">{t("chat.viewAllCapabilities")}</button></div><div className="flex items-end gap-2 rounded-2xl border border-slate-200 bg-white p-2 pl-4 shadow-[0_2px_12px_rgba(0,0,0,0.06)] focus-within:border-blue-300"><textarea value={inputText} onChange={event => setInputText(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); handleSendMessage(); } }} placeholder={backendOnline === false ? t("chat.placeholder.backendOffline") : !llmConfigured ? t("chat.placeholder.llmMissing") : !dataSummary ? t("chat.placeholder.datasetMissing") : t("chat.placeholder.input")} className="max-h-32 min-h-[44px] w-full min-w-0 resize-none bg-transparent py-3 text-sm text-slate-700 focus:outline-none" disabled={sessionBusy || !activeSessionId || backendOnline === false} rows={1} />{isStreaming ? <button onClick={handleStopStreaming} aria-label={en ? "Stop analysis" : "停止分析"} className="mb-1 shrink-0 rounded-xl bg-rose-500 p-2.5 text-white"><Square className="h-4 w-4 fill-current" /></button> : <button onClick={() => handleSendMessage()} aria-label={t("chat.send")} disabled={sessionBusy || !inputText.trim() || !activeSessionId} className="mb-1 shrink-0 rounded-xl bg-blue-600 p-2.5 text-white disabled:opacity-40"><Send className="h-4 w-4" /></button>}</div><div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[10px] text-slate-400"><button onClick={() => setResponseMode(responseMode === "detailed" ? "concise" : "detailed")} className="rounded border border-slate-200 px-2 py-1">{t("chat.responseMode", { mode: responseMode === "detailed" ? t("chat.detailed") : t("chat.concise") })}</button>{lastUserQuery && !isStreaming && <button onClick={() => handleSendMessage(lastUserQuery)} className="rounded border border-slate-200 px-2 py-1">{t("chat.retryLast")}</button>}<button onClick={() => navigate("reports")} className="flex items-center gap-1 rounded border border-slate-200 px-2 py-1"><Download className="h-3 w-3" />{t("chat.report")}</button></div></div>
         </div>
       </section>}
-      {route === "datasets" && <DatasetsPage datasets={datasets} activeSessionId={activeSessionId} activeVersionId={activeVersionId} onChanged={refreshDatasetState} onError={message => setError({ raw: message })} />}
-      {route === "capabilities" && <CapabilitiesPage capabilities={capabilities} tools={availableTools} searchStatus={searchStatusQuery.data} loadingTool={quickToolLoading} isStreaming={isStreaming} onPrompt={choosePrompt} onRun={handleQuickTool} />}
-      {route === "reports" && <ReportsPage activeSessionId={activeSessionId} onError={message => setError({ raw: message })} />}
-      {route === "settings" && <SettingsPage profile={selectedProfile} connected={llmConfigured} onOpen={() => setShowAdvancedLLM(true)} onDisconnect={handleDisconnectLLM} />}
+      {route === "datasets" && <DatasetsPage busy={sessionBusy} onBinding={setMutating} datasets={datasets} activeSessionId={activeSessionId} activeVersionId={activeVersionId} onChanged={refreshDatasetState} onError={message => setError({ raw: message })} />}
+      {route === "capabilities" && <CapabilitiesPage capabilities={capabilities} tools={availableTools} searchStatus={searchStatusQuery.data} loadingTool={quickToolLoading} isStreaming={sessionBusy || summaryQuery.isPending} onPrompt={choosePrompt} onRun={handleQuickTool} />}
+      {route === "reports" && <ReportsPage sessionName={activeSession?.name} activeSessionId={sessionBusy ? "" : activeSessionId} onError={message => setError({ raw: message })} />}
+      {route === "settings" && <SettingsPage skipPrompt={skipQuickToolChatPrompt} onSkipPrompt={handleQuickToolPromptPreference} profile={selectedProfile} connected={llmConfigured} onOpen={() => setShowAdvancedLLM(true)} onDisconnect={handleDisconnectLLM} />}
       <QuickToolReturnPrompt
         open={showQuickToolChatPrompt}
         dontRemind={skipQuickToolChatPrompt}

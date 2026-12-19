@@ -8,11 +8,13 @@ import type { SourceFormat } from "../../api";
 import { adapterLabel, importStatusLabel, localizeErrorMessage } from "../../uiLabels";
 import { useI18n } from "../../i18n";
 
-export function DatasetsPage({ datasets, activeSessionId, activeVersionId, onChanged, onError }: {
+export function DatasetsPage({ busy, onBinding, datasets, activeSessionId, activeVersionId, onChanged, onError }: {
+  busy?: boolean;
+  onBinding?: (value:boolean)=>void;
   datasets: DatasetRecord[];
   activeSessionId: string;
   activeVersionId?: string;
-  onChanged: () => Promise<void> | void;
+  onChanged: (rebound?:boolean) => Promise<void> | void;
   onError: (message: string) => void;
 }) {
   const { locale, t } = useI18n();
@@ -21,13 +23,35 @@ export function DatasetsPage({ datasets, activeSessionId, activeVersionId, onCha
   const [files, setFiles] = useState<File[]>([]);
   const [name, setName] = useState(() => t("datasets.defaultName"));
   const [format, setFormat] = useState<SourceFormat>("auto");
-  const [uploading, setUploading] = useState(false);
+  const en = locale === "en-US";
+  const [saving, setSaving] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [notice, setNotice] = useState("");
+  const pending = (id:string):DatasetImportStatus => ({id,status:"queued",created_at:"",updated_at:"",metrics:{progress:0}});
+  const [sending, setUploading] = useState(false);
   const [directoryLoading, setDirectoryLoading] = useState(false);
   const [directory, setDirectory] = useState("./my_patents");
-  const [job, setJob] = useState<DatasetImportStatus | null>(null);
+  const [job, setJob] = useState<DatasetImportStatus | null>(() => {
+    try { const id=sessionStorage.getItem("pendingImport"); return id ? pending(id) : null; }
+    catch { return null; }
+  });
+  const uploading = sending || job?.status === "queued" || job?.status === "parsing";
+  const imported = datasets.find(d=>d.id === job?.metrics?.dataset_id);
+  const revision = JSON.stringify(datasets.map(d=>[d.id,d.version_count,d.latest_version.version_id || d.latest_version.id]));
+  useEffect(()=>{
+    let active=true;
+    setHistory({});
+    for (const d of datasets) {
+      if (d.version_count < 2) continue;
+      void fetchDatasetVersions(d.id).then(({versions})=>{
+        if(active) setHistory(prev=>({...prev,[d.id]:versions}));
+      }).catch(e=>{if(active) onError(String(e));});
+    }
+    return ()=>{active=false;};
+  },[revision]);
 
   useEffect(() => {
-    if (!job || !["queued", "parsing"].includes(job.status)) return;
+    if (paused || !job || !["queued", "parsing"].includes(job.status)) return;
     let active = true;
     let timer: number;
     const poll = async () => {
@@ -37,26 +61,33 @@ export function DatasetsPage({ datasets, activeSessionId, activeVersionId, onCha
         setJob(next);
         if (["completed", "failed", "interrupted"].includes(next.status)) {
           setUploading(false);
+          try { sessionStorage.removeItem("pendingImport"); } catch { /* unavailable */ }
           await onChanged();
         } else {
           timer = window.setTimeout(poll, 700);
         }
       } catch (error) {
         if (!active) return;
+        if ((error as {status?:number}).status === 404) {
+          try { sessionStorage.removeItem("pendingImport"); } catch { /* unavailable */ }
+          setJob(null);
+        } else setPaused(true);
         setUploading(false);
         onError((error as Error).message);
       }
     };
     timer = window.setTimeout(poll, 700);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [job?.id, job?.status]);
+  }, [job?.id, job?.status, paused]);
 
   const startUpload = async () => {
     if (!files.length) return;
     setUploading(true);
     try {
       const created = await uploadDataset(files, name, format);
-      setJob({ id: created.import_id, status: "queued", created_at: "", updated_at: "", metrics: { progress: 0 } });
+      try { sessionStorage.setItem("pendingImport", created.import_id); } catch { /* unavailable */ }
+      setJob(pending(created.import_id));
+      setPaused(false);
     } catch (error) {
       setUploading(false);
       onError((error as Error).message);
@@ -67,12 +98,23 @@ export function DatasetsPage({ datasets, activeSessionId, activeVersionId, onCha
     if (!activeSessionId) return onError(t("datasets.createSessionRequired"));
     if (activeVersionId !== versionId && !window.confirm(t("datasets.switchConfirm"))) return;
     try {
-      await bindSessionDataset(activeSessionId, versionId);
-      await onChanged();
+      setSaving(true);
+      onBinding?.(true);
+      const result = await bindSessionDataset(activeSessionId, versionId);
+      setNotice(en ? "Outdated results: " + result.stale_evidence_count : "已过期的工具证据数量：" + result.stale_evidence_count);
+      await onChanged(true);
     } catch (error) {
       onError((error as Error).message);
-    }
+    } finally { setSaving(false); onBinding?.(false); }
   };
+
+  async function archive(dataset:DatasetRecord) {
+    if (!confirm((en ? "Archive this dataset in the library? " : "确认将此数据集标为归档？") + dataset.name)) return;
+    setSaving(true);
+    try { await updateDataset(dataset.id,{status:"archived"}); await onChanged(); }
+    catch(e) { onError(String(e)); }
+    finally { setSaving(false); }
+  }
 
   const loadDirectory = async () => {
     setDirectoryLoading(true);
@@ -91,6 +133,7 @@ export function DatasetsPage({ datasets, activeSessionId, activeVersionId, onCha
       <div className="mx-auto max-w-6xl space-y-6">
         <div><h1 className="text-2xl font-bold text-slate-900">{t("datasets.title")}</h1><p className="mt-1 text-sm text-slate-500">{t("datasets.subtitle")}</p></div>
         <SourceHub changed={onChanged}/>
+        <p className="text-xs text-slate-600">{en ? "The EPO form below runs separately from source management." : "下方 EPO 表单单独执行，不参与上方的采集任务。"}</p>
         <AcquisitionPanel onChanged={onChanged} onError={onError}/>
         <section className="grid gap-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:grid-cols-[1fr_360px]">
           <button type="button" onClick={() => inputRef.current?.click()} className="min-h-44 rounded-2xl border-2 border-dashed border-blue-200 bg-blue-50/50 p-6 text-center hover:border-blue-400">
@@ -104,6 +147,11 @@ export function DatasetsPage({ datasets, activeSessionId, activeVersionId, onCha
             <label className="block text-xs font-medium text-slate-600">{t("datasets.name")}<input value={name} onChange={event => setName(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm" /></label>
             <label className="block text-xs font-medium text-slate-600">{t("datasets.format")}<select value={format} onChange={event => setFormat(event.target.value as SourceFormat)} className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"><option value="canonical_jsonl">{adapterLabel("canonical_jsonl",locale)}</option><option value="auto">{t("datasets.autoFormat")}</option><option value="wos_dii">{t("datasets.formatWos")}</option><option value="google_patents_jsonl">{t("datasets.formatGoogle")}</option><option value="uspto_grant_xml">{t("datasets.formatUsptoGrant")}</option><option value="uspto_file_wrapper_json">{t("datasets.formatUsptoWrapper")}</option></select><span className="mt-1 block text-[10px] font-normal text-slate-400">{t("datasets.formatHelp")}</span></label>
             <button onClick={startUpload} disabled={!files.length || uploading} className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <UploadCloud className="h-4 w-4" />}{t("datasets.upload")}</button>
+            {paused && <button className="text-blue-700" onClick={()=>setPaused(false)}>{en?"Retry status check":"重新查询导入进度"}</button>}
+            {job?.status==="completed" && job.metrics?.deduplicated && <p role="status" className="text-sm break-all">
+              {en?"Identical records found. Reused existing dataset: ":"内容相同，已复用已有数据集，保留原名称："}
+              <a className="underline" href={"#"+job.metrics.dataset_id} onClick={e=>{e.preventDefault();document.getElementById(job.metrics!.dataset_id!)?.scrollIntoView();}}>{imported?.name || job.metrics.dataset_id}</a> · {job.dataset_version_id}
+            </p>}
             {job && <div className={`rounded-lg p-3 text-xs ${job.status === "failed" ? "bg-rose-50 text-rose-700" : "bg-slate-50 text-slate-600"}`}><div className="flex justify-between"><span>{importStatusLabel(job.status, locale)}</span><span>{job.metrics?.progress || 0}%</span></div><div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-200"><div className="h-full bg-blue-600 transition-all" style={{ width: `${job.metrics?.progress || 0}%` }} /></div>{job.error && <p className="mt-2">{localizeErrorMessage(job.error, locale)}</p>}</div>}
           </div>
         </section>
@@ -116,16 +164,18 @@ export function DatasetsPage({ datasets, activeSessionId, activeVersionId, onCha
 
         <section>
           <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold text-slate-800">{t("datasets.library")}</h2><span className="text-xs text-slate-400">{t("datasets.count", { count: datasets.length })}</span></div>
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {notice && <p role="status">{notice}</p>}<div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {datasets.map(dataset => {
               const versionId = dataset.latest_version.id || dataset.latest_version.version_id || "";
-              const active = versionId === activeVersionId;
-              return <article key={dataset.id} className={`rounded-2xl border bg-white p-4 shadow-sm ${active ? "border-blue-300 ring-2 ring-blue-100" : "border-slate-200"}`}>
+              const latest = versionId === activeVersionId;
+              const active = latest || Boolean(activeVersionId && history[dataset.id]?.some(v=>(v.id || v.version_id)===activeVersionId));
+              return <article id={dataset.id} key={dataset.id} className={`min-w-0 [overflow-wrap:anywhere] rounded-2xl border bg-white p-4 shadow-sm ${active ? "border-blue-300 ring-2 ring-blue-100" : "border-slate-200"}`}>
                 <div className="flex items-start justify-between"><div className="rounded-lg bg-slate-100 p-2 text-slate-600"><Database className="h-5 w-5" /></div>{active && <span className="flex items-center gap-1 text-[10px] text-emerald-600"><CheckCircle2 className="h-3 w-3" />{t("datasets.currentSession")}</span>}</div>
                 <h3 className="mt-3 truncate font-semibold text-slate-800">{dataset.name}</h3>
                 <p className="mt-1 text-xs text-slate-500">{t("datasets.versions", { records: dataset.latest_version.record_count.toLocaleString(), versions: dataset.version_count, adapter: adapterLabel(dataset.latest_version.adapter, locale) })}</p>
-                <details className="mt-3 text-xs" onToggle={async e=>{if(e.currentTarget.open && !history[dataset.id]){try{const result=await fetchDatasetVersions(dataset.id);setHistory(previous=>({...previous,[dataset.id]:result.versions}));}catch(error){onError((error as Error).message);}}}}><summary className="cursor-pointer text-blue-700">{t("datasets.history")}</summary>{(history[dataset.id] || []).map(version=>{const id=version.id || version.version_id || "";return <div key={id} className="mt-2 space-y-1 rounded border p-2"><p className="break-all font-mono">{id}</p><p>{version.created_at} · {version.record_count}</p><pre className="overflow-auto">{JSON.stringify(version.field_coverage,null,2)}</pre><button disabled={id===activeVersionId} onClick={()=>bind(id)} className="rounded bg-blue-50 px-2 py-1">{id===activeVersionId?t("datasets.bound"):t("datasets.bind")}</button></div>;})}</details>
-                <div className="mt-4 grid grid-cols-2 gap-2"><button disabled={active || !versionId} onClick={() => bind(versionId)} className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white disabled:bg-slate-200 disabled:text-slate-500">{active ? t("datasets.bound") : t("datasets.bind")}</button><button onClick={async () => { await updateDataset(dataset.id, { status: "archived" }); await onChanged(); }} className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-600"><Archive className="h-3.5 w-3.5" />{t("datasets.archive")}</button></div>
+                {active && !latest && <p className="text-xs break-all">{en?"Bound":"当前版本"} {activeVersionId} · {en?"Latest":"最新版"} {versionId}</p>}
+                <details className="mt-3 text-xs" onToggle={async e=>{if(e.currentTarget.open && !history[dataset.id]){try{const result=await fetchDatasetVersions(dataset.id);setHistory(previous=>({...previous,[dataset.id]:result.versions}));}catch(error){onError((error as Error).message);}}}}><summary className="cursor-pointer text-blue-700">{t("datasets.history")}</summary>{(history[dataset.id] || []).map(version=>{const id=version.id || version.version_id || "";return <div key={id} className="mt-2 space-y-1 rounded border p-2"><p className="break-all font-mono">{id}</p><p>{version.created_at} · {version.record_count}</p><pre className="overflow-auto">{JSON.stringify(version.field_coverage,null,2)}</pre><button disabled={busy || saving || id===activeVersionId} onClick={()=>bind(id)} className="rounded bg-blue-50 px-2 py-1">{id===activeVersionId?t("datasets.bound"):t("datasets.bind")}</button></div>;})}</details>
+                <div className="mt-4 grid grid-cols-2 gap-2"><button disabled={busy || saving || latest || !versionId} onClick={() => bind(versionId)} className="rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white disabled:bg-slate-200 disabled:text-slate-500">{latest ? t("datasets.bound") : active ? (en?"Switch to latest":"切换到最新版") : t("datasets.bind")}</button><button disabled={busy || saving || dataset.status==="archived"} onClick={()=>archive(dataset)} className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-600"><Archive className="h-3.5 w-3.5" />{dataset.status==="archived" ? (en?"Archived":"已归档") : t("datasets.archive")}</button></div>
               </article>;
             })}
             {!datasets.length && <div className="col-span-full rounded-2xl border border-dashed border-slate-300 p-10 text-center text-sm text-slate-500">{t("datasets.empty")}</div>}

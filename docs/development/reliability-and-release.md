@@ -13,11 +13,11 @@
 
 ## 校验与升级
 
-在空目录中创建 `release/` 子目录，将 [V3.3 发布页](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3)的 `PatentAgent-V3.3.tar.gz` 和 `PatentAgent-V3.3.sha256` 都保存到该子目录。校验文件记录的路径含 `release/`，请在其父目录执行以下命令。
+在空目录中创建 `release/` 子目录，将 [V3.3.1 发布页](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.1)的 `PatentAgent-V3.3.1.tar.gz` 和 `PatentAgent-V3.3.1.sha256` 都保存到该子目录。校验文件记录的路径含 `release/`，请在其父目录执行以下命令。
 
 ```bash
-shasum -a 256 -c release/PatentAgent-V3.3.sha256 &&
-  tar -xzf release/PatentAgent-V3.3.tar.gz &&
+shasum -a 256 -c release/PatentAgent-V3.3.1.sha256 &&
+  tar -xzf release/PatentAgent-V3.3.1.tar.gz &&
   cd PatentAgent
 ```
 

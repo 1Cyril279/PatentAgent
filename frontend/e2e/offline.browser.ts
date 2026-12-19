@@ -41,7 +41,7 @@ test("offline upload, session binding and filing-year application evidence", asy
   await page.getByRole("button", {name:"回到聊天页面"}).click();
   await expect(page.getByRole("figure", {name:"申请日期 · 申请数"})).toBeVisible();
   await page.getByText("按统计分组查看原始文献证据").click();
-  const select = page.getByLabel("Evidence bin");
+  const select = page.getByLabel("证据分组");
   await expect(select.locator("option")).toHaveText(["2018", "2019"]);
   for (const [year, publications] of [
     ["2018", ["US-900000001-A1", "US-900000001-B2"]], ["2019", ["US-900000002-A1"]],
@@ -50,7 +50,7 @@ test("offline upload, session binding and filing-year application evidence", asy
     await page.getByRole("button", {name:"查看此分组证据"}).click();
     const heading = page.getByRole("heading", {name:`${year} · 申请日期 · 申请数 · 1 · ${version}`});
     await expect(heading).toBeVisible();
-    const members = heading.locator("..").locator("article summary");
+    const members = heading.locator("..").locator("article > details > summary");
     await expect(members).toHaveCount(publications.length);
     for (const publication of publications) await expect(members.filter({hasText:publication})).toHaveCount(1);
   }
@@ -67,6 +67,8 @@ test("offline upload, session binding and filing-year application evidence", asy
   await expect(next).toBeVisible();
   await next.getByRole("button",{name:"绑定会话",exact:true}).click();
   await expect(next.getByRole("button",{name:"已绑定",exact:true})).toBeDisabled();
+  await page.getByRole("button",{name:"智能分析",exact:true}).click();
+  await expect(page.getByText("数据已变更 · 历史证据").first()).toBeVisible();
   await page.goto("/capabilities");
   await page.locator("aside").getByTitle("技术手段—功效矩阵",{exact:true}).click();
   await page.getByRole("button",{name:"执行",exact:true}).click();

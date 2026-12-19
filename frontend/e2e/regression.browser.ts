@@ -1,0 +1,90 @@
+import { expect, test } from "@playwright/test";
+import path from "node:path";
+
+test("history restores the session and its own draft, including after a failed switch", async ({page})=>{
+  await page.goto("/chat/new");
+  await expect(page).toHaveURL(/chat\/session_/);
+  const first=page.url();
+  const nav=(name:string)=>page.getByRole("button",{name,exact:true}).click();
+  const draft=page.locator("textarea").first();
+  await draft.fill("A draft");
+  await nav("数据集");
+  await nav("智能分析");
+  await nav("新会话");
+  await expect.poll(()=>page.url()).not.toBe(first);
+  const second=page.url();
+  await expect(draft).toHaveValue("");
+  await draft.fill("B draft");
+  await page.goBack();
+  await page.goBack();
+  await expect(page).toHaveURL(first);
+  await expect(draft).toHaveValue("A draft");
+  await page.goForward();
+  await page.route("**/api/sessions/"+second.split("/").pop(),route=>route.fulfill({status:503,json:{detail:"offline"}}),{times:1});
+  await page.goForward();
+  await nav("重新加载会话");
+  await expect(page).toHaveURL(second);
+  await expect(draft).toHaveValue("B draft");
+  await page.setViewportSize({width:390,height:844});
+  const opener=page.getByRole("button",{name:"打开上下文栏"});
+  await opener.click();
+  await page.keyboard.press("Escape");
+  await expect(opener).toBeFocused();
+  await opener.click();
+  await page.locator("dialog [data-session]").last().click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
+test("preloaded data reuse, narrow cards and collection draft",async({page})=>{
+  test.skip(!process.env.PATENTAGENT_HUB_FIXTURE,"Uses preloaded trend.jsonl");
+  await page.goto("/datasets");
+  await page.locator('input[type="file"]').setInputFiles(path.resolve("../samples/offline/trend.jsonl"));
+  await page.getByLabel("数据集名称").fill("重复导入");
+  await page.getByRole("button",{name:"上传并导入"}).click();
+  await expect(page.getByText(/已复用已有数据集/)).toBeVisible();
+  await page.setViewportSize({width:390,height:844});
+  const panel=page.locator("main > .overflow-y-auto");
+  await expect.poll(()=>panel.evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
+  await page.setViewportSize({width:1440,height:960});
+  const toggle=page.getByRole("button",{name:/专利数据源管理/});
+  await toggle.click();
+  await page.getByRole("article").filter({hasText:"本机数据 · search"}).getByText("使用").click();
+  const query=page.getByLabel("检索式",{exact:true});
+  await query.fill("demonstration");
+  await toggle.click();
+  await toggle.click();
+  await expect(query).toHaveValue("demonstration");
+  await page.getByLabel(/国家或组织代码/).fill("US");
+  await page.getByText("预览发送范围与费用").click();
+  await expect(page.getByText(/日期不限/)).toBeVisible();
+  await page.getByText("在线获取",{exact:true}).click();
+  await expect(page.getByText("确认执行")).toBeVisible();
+  await page.locator("#locale-select").selectOption("en-US");
+  await expect(page.getByText("Confirm and run")).toBeVisible();
+});
+
+test("report failure does not appear as an empty library",async({page})=>{
+  await page.route("**/api/reports",route=>route.fulfill({status:503,json:{detail:"offline"}}));
+  await page.goto("/reports");
+  const retry=page.getByText("重新加载报告");
+  await expect(retry).toBeVisible();
+  await expect(page.getByText(/还没有报告/)).toHaveCount(0);
+  await page.route("**/api/reports",route=>route.fulfill({json:{reports:[]}}));
+  await retry.click();
+  await expect(page.getByText(/还没有报告/)).toBeVisible();
+});
+
+test("tool failures can be retried on the capabilities page",async({page})=>{
+  test.skip(!process.env.PATENTAGENT_HUB_FIXTURE,"Uses preloaded trend.jsonl");
+  await page.goto("/chat/new");
+  const draft=page.locator("textarea").first();
+  await draft.fill("正在组词");
+  await draft.dispatchEvent("keydown",{key:"Enter",isComposing:true});
+  await expect(page.getByText(/请先配置语言模型/)).toHaveCount(0);
+  await page.goto("/capabilities");
+  await page.route("**/api/tools/analyze_patent_trend",route=>route.fulfill({status:503,json:{detail:"retry-me"}}),{times:1});
+  await page.locator("aside").getByTitle("公开趋势",{exact:true}).click();
+  await page.getByRole("button",{name:"执行",exact:true}).click();
+  await page.getByRole("button",{name:"重试",exact:true}).click();
+  await expect(page.getByRole("button",{name:"回到聊天页面"})).toBeVisible();
+});

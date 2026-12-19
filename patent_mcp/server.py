@@ -57,7 +57,7 @@ def create_server(config, *, local_stdio=False):
     server = Server(
         name="patent-agent",
         lifespan=lifespan,
-        version="3.3.0",
+        version="3.3.1",
         instructions=(
             "PatentAgent exposes its runtime patent-analysis tool registry over MCP. "
             "Load patent data by setting "
