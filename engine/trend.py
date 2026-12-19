@@ -1,10 +1,16 @@
 """专利公开趋势分析（WoS PD 公开日期）"""
 
 from collections import Counter
+from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import date
+import hashlib
+import json
 
+import numpy as np
 import pandas as pd
 
+from engine.adapters.common import normalized_application_number
 from models.analysis_results import MonthlyTrendResult, YearlyTrendResult, GrowthRateResult
 
 
@@ -14,12 +20,12 @@ def audit_publication_time_coverage(
     """Separate partial tail years, historical gaps and publication lag warnings."""
     if df.empty or "year" not in df or "month" not in df:
         return {}, []
-    valid = df.dropna(subset=["year", "month"]).copy()
+    valid = df.dropna(subset=["year", "month"])
     if valid.empty:
         return {}, []
     coverage = {
         int(year): sorted({int(month) for month in group["month"] if 1 <= int(month) <= 12})
-        for year, group in valid.groupby("year")
+        for year, group in valid[["year", "month"]].drop_duplicates().groupby("year")
     }
     latest_year = max(coverage)
     try:
@@ -129,29 +135,142 @@ def compute_ipc_counts(df: pd.DataFrame) -> list[dict]:
     return [{"ipc": k, "count": v} for k, v in ipc_ctr.most_common()]
 
 
-def select_trend_population(storage, *, date_basis="publication", count_unit="publications", year_start=None, year_end=None, ipc_filter=None, applicant_filter=None, chart_type="monthly", **_):
-    """Return counted units and their exact publication members, using real IDs."""
-    from engine.adapters.common import normalized_application_number
-    import hashlib
-    import json
-    column={"publication":"publication_date","filing":"filing_date","priority":"priority_date","grant":"grant_date"}[date_basis]
-    df=storage.query(ipc_filter=ipc_filter,applicant_filter=applicant_filter).copy()
-    df["_basis_date"]=pd.to_datetime(df.get(column,pd.Series(index=df.index,dtype=str)),errors="coerce")
-    missing_dates=int(df["_basis_date"].isna().sum())
-    id_column={"publications":"patent_number","applications":"application_number","families":"family_id"}[count_unit]
-    ids=df.get(id_column,pd.Series("",index=df.index)).fillna("").astype(str).str.strip()
-    if count_unit=="applications":ids=ids.map(normalized_application_number)
-    missing_ids=int(ids.eq("").sum());df["_unit_id"]=ids
-    df=df[ids.ne("")]
-    units=[];membership={}
-    for ident,group in df.groupby("_unit_id",sort=True):
-        valid=group["_basis_date"].dropna()
-        if valid.empty:continue
-        selected=valid.min();year=int(selected.year)
-        if year_start is not None and year<year_start or year_end is not None and year>year_end:continue
-        bin_id=f"{year}-{selected.month:02d}" if chart_type=="monthly" else str(year)
-        numbers=sorted(set(group["patent_number"].astype(str)))
-        membership.setdefault(bin_id,[]).append({"unit_id":str(ident),"date":selected.date().isoformat(),"publication_numbers":numbers})
-        units.append({"year":year,"month":int(selected.month),"publication_date":selected.date().isoformat()})
-    descriptors={key:{"unit_count":len(value),"membership_sha256":hashlib.sha256(json.dumps(value,sort_keys=True,separators=(",",":")).encode()).hexdigest()} for key,value in membership.items()}
-    return pd.DataFrame(units,columns=["year","month","publication_date"]),membership,{"date_basis":date_basis,"count_unit":count_unit,"date_semantics":column,"missing_date_records":missing_dates,"missing_identity_records":missing_ids,"excluded_missing_unit_or_date":True,"evidence_bins":descriptors,"evidence_selector_version":"trend-units-v1"}
+DATE_COLUMNS = {
+    "publication": "publication_date", "filing": "filing_date",
+    "priority": "priority_date", "grant": "grant_date",
+}
+UNIT_COLUMNS = {
+    "publications": "patent_number", "applications": "application_number", "families": "family_id",
+}
+
+
+@dataclass
+class TrendUnits:
+    # Integer codes keep member lookups independent of row labels and partition boundaries.
+    codes: np.ndarray
+    labels: pd.Index
+    first: pd.Series
+    missing: pd.Series
+
+    def member_lists(self, numbers, selected):
+        """Emit exact, sorted publication sets, including rows with missing dates."""
+        if not len(selected):
+            return
+        values = numbers.to_numpy()
+        if len(self.labels) == len(values):
+            # Common case: one publication per unit. Scatter directly into ID order.
+            ordered = np.empty(len(values), dtype=object)
+            ordered[self.codes] = values
+            for number in ordered[selected]:
+                yield [number]
+            return
+        order = np.argsort(self.codes, kind="stable")
+        ordered = values[order]
+        boundaries = np.concatenate(([0], np.bincount(self.codes).cumsum()))
+        for code in selected:
+            start, end = boundaries[code:code + 2]
+            yield sorted(set(ordered[start:end]))
+
+    def frame(self):
+        if self.first.empty:
+            return pd.DataFrame(columns=["year", "month", "publication_date"])
+        codes, dates = pd.factorize(self.first)
+        iso_dates = np.array([value.date().isoformat() for value in dates], dtype=object)
+        return pd.DataFrame({
+            "year": self.first.dt.year.to_numpy(dtype=int),
+            "month": self.first.dt.month.to_numpy(dtype=int),
+            "publication_date": iso_dates[codes],
+        })
+
+
+class TrendPopulation:
+    """Project the counting fields once for all units sharing a date axis."""
+
+    def __init__(self, storage, date_basis, count_units, ipc_filter=None, applicant_filter=None):
+        self.column = DATE_COLUMNS[date_basis]
+        columns = ["patent_number", self.column] + [UNIT_COLUMNS[unit] for unit in count_units]
+        self.rows = storage.query(
+            columns=list(dict.fromkeys(columns)), ipc_filter=ipc_filter, applicant_filter=applicant_filter,
+        )
+        self.numbers = self.rows["patent_number"].astype(str)
+        self.dates = pd.to_datetime(
+            self.rows.get(self.column, pd.Series(index=self.rows.index, dtype=str)), errors="coerce",
+        )
+        self.missing_dates = int(self.dates.isna().sum())
+
+    def group(self, count_unit, year_start=None, year_end=None):
+        field = UNIT_COLUMNS[count_unit]
+        ids = self.rows[field] if field in self.rows else pd.Series("", index=self.rows.index)
+        ids = ids.fillna("").astype(str).str.strip()
+        if count_unit == "applications":
+            ids = ids.map(normalized_application_number)
+        missing = ids.eq("")
+        codes, labels = pd.factorize(ids, sort=True)
+        # Aggregate across all partitions before applying the requested year window.
+        first = self.dates.groupby(codes, sort=True).min().dropna()
+        if missing.any():
+            first = first.drop(labels.get_loc(""), errors="ignore")
+        if year_start is not None:
+            first = first[first.dt.year >= year_start]
+        if year_end is not None:
+            first = first[first.dt.year <= year_end]
+        return TrendUnits(codes, labels, first, missing)
+
+
+def _evidence(units, frame, numbers, chart_type, include_members, page, checkpoint):
+    """Stream each bin's exact JSON list into SHA-256 without retaining other pages."""
+    membership, hashes, counts = {}, {}, Counter()
+    encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
+    codes = units.first.index.to_numpy()
+    labels = units.labels.to_numpy()[codes]
+    dates = frame["publication_date"].to_numpy()
+    prefix = 7 if chart_type == "monthly" else 4
+    for index, (ident, day, publications) in enumerate(zip(
+        labels, dates, units.member_lists(numbers, codes), strict=True,
+    )):
+        if checkpoint and index % 4096 == 0:
+            checkpoint()
+        key = day[:prefix]
+        group = {"unit_id": ident, "date": day, "publication_numbers": publications}
+        if key not in hashes:
+            hashes[key] = hashlib.sha256(b"[")
+        else:
+            hashes[key].update(b",")
+        # v1 uses default ASCII escapes. The review signature has a separate UTF-8 contract.
+        hashes[key].update(encoder.encode(group).encode("ascii"))
+        if include_members and (page is None or page[1] <= counts[key] < page[1] + page[2]):
+            membership.setdefault(key, []).append(group)
+        counts[key] += 1
+    descriptors = {}
+    for key, digest in hashes.items():
+        digest.update(b"]")
+        descriptors[key] = {"unit_count": counts[key], "membership_sha256": digest.hexdigest()}
+    return membership, descriptors
+
+
+def select_trend_population(
+    storage, *, date_basis="publication", count_unit="publications", year_start=None,
+    year_end=None, ipc_filter=None, applicant_filter=None, chart_type="monthly",
+    include_members=True, page=None, phase=nullcontext, checkpoint=None, **_,
+):
+    """Select all units, or verify one complete bin and emit only its requested page."""
+    with phase("trend_population"):
+        population = TrendPopulation(storage, date_basis, [count_unit], ipc_filter, applicant_filter)
+        units = population.group(count_unit, year_start, year_end)
+        if page is not None:
+            parts = page[0].split("-")
+            mask = units.first.dt.year.eq(int(parts[0]))
+            if chart_type == "monthly":
+                mask &= units.first.dt.month.eq(int(parts[1]))
+            units.first = units.first[mask]
+        frame = units.frame()
+    with phase("trend_evidence"):
+        membership, descriptors = _evidence(
+            units, frame, population.numbers, chart_type, include_members, page, checkpoint,
+        )
+    return frame, membership, {
+        "date_basis": date_basis, "count_unit": count_unit, "date_semantics": population.column,
+        "missing_date_records": population.missing_dates, "missing_identity_records": int(units.missing.sum()),
+        "excluded_missing_unit_or_date": True, "evidence_bins": descriptors,
+        "evidence_selector_version": "trend-units-v1",
+    }

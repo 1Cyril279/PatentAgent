@@ -1,6 +1,7 @@
 """Tool: 专利公开趋势分析"""
 
 from tools.base import Tool, tool_registry
+from tools.runtime import checkpoint, phase
 from storage.datastore import PatentDataStore
 from engine import trend
 from models.analysis_results import MonthlyTrendResult
@@ -53,7 +54,8 @@ class TrendTool(Tool):
                       date_basis: str = "publication", count_unit: str = "publications") -> MonthlyTrendResult:
         df, _members, semantics = trend.select_trend_population(storage, date_basis=date_basis, count_unit=count_unit,
             year_start=year_start, year_end=year_end, ipc_filter=ipc_filter,
-            applicant_filter=applicant_filter, chart_type=chart_type)
+            applicant_filter=applicant_filter, chart_type=chart_type,
+            include_members=False, phase=phase, checkpoint=checkpoint)
         if chart_type == "yearly":
             result = trend.compute_yearly_trend(df)
         else:
@@ -70,7 +72,7 @@ class TrendTool(Tool):
             result.warnings.append("非公开日期趋势按所选日期过滤；缺少真实分组 ID 或日期的单位已排除。")
             return result
         time_audit, warnings = trend.audit_publication_time_coverage(
-            df, storage.audit().get("data_as_of", ""),
+            df, storage.data_as_of(),
         )
         result.result_metadata["time_coverage"] = time_audit
         result.warnings.extend(warnings)
