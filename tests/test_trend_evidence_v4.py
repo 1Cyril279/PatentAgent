@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import pandas as pd
 import pytest
 from httpx import AsyncClient,ASGITransport
@@ -7,7 +9,111 @@ from storage.datastore import PatentDataStore
 from storage.conversation_store import ConversationStore
 from patent_agent.application import DatasetImportService,DatasetRuntimeManager
 from engine.trend import select_trend_population
+from engine import trend
+from engine.adapters.common import normalized_application_number
+from patent_agent.application.review_source import digest
 import server
+
+
+def _legacy_selector(store, *, date_basis, count_unit, chart_type, year_start, year_end,
+                     ipc_filter=None, applicant_filter=None):
+    """Small-data reference for the persisted trend-units-v1 byte contract."""
+    column = {"publication": "publication_date", "filing": "filing_date",
+              "priority": "priority_date", "grant": "grant_date"}[date_basis]
+    field = {"publications": "patent_number", "applications": "application_number",
+             "families": "family_id"}[count_unit]
+    frame = store.query(ipc_filter=ipc_filter, applicant_filter=applicant_filter).copy()
+    dates = pd.to_datetime(frame.get(column, pd.Series(index=frame.index, dtype=str)), errors="coerce")
+    ids = frame.get(field, pd.Series("", index=frame.index)).fillna("").astype(str).str.strip()
+    if count_unit == "applications":
+        ids = ids.map(normalized_application_number)
+    frame["_unit_id"] = ids
+    frame["_date"] = dates
+    rows, bins = [], {}
+    for ident, group in frame[ids.ne("")].groupby("_unit_id", sort=True):
+        valid = group["_date"].dropna()
+        if valid.empty:
+            continue
+        first = valid.min()
+        if not year_start <= first.year <= year_end:
+            continue
+        key = f"{first.year}-{first.month:02d}" if chart_type == "monthly" else str(first.year)
+        selected = first.date().isoformat()
+        bins.setdefault(key, []).append({
+            "unit_id": str(ident), "date": selected,
+            "publication_numbers": sorted(set(group["patent_number"].astype(str))),
+        })
+        rows.append((first.year, first.month, selected))
+    descriptors = {
+        key: {"unit_count": len(members), "membership_sha256": hashlib.sha256(
+            json.dumps(members, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()}
+        for key, members in bins.items()
+    }
+    metadata = {
+        "date_basis": date_basis, "count_unit": count_unit, "date_semantics": column,
+        "missing_date_records": int(dates.isna().sum()),
+        "missing_identity_records": int(ids.eq("").sum()),
+        "excluded_missing_unit_or_date": True, "evidence_bins": descriptors,
+        "evidence_selector_version": "trend-units-v1",
+    }
+    return pd.DataFrame(rows, columns=["year", "month", "publication_date"]), bins, metadata
+
+
+def _mixed_store():
+    return PatentDataStore(pd.DataFrame({
+        "patent_number": ["CN甲", "US2", "US3", "EP1", "US2", "EP2", "JP1", "KR1"],
+        "publication_date": ["2021-02-02", "2022-02-02", "", "2017-01-05",
+                             "2021-02-01", "2021-02-03", "2021-04-03", "2020-10-01"],
+        "filing_date": ["2019-01-01", "2018-03-01", None, "2017-01-01",
+                        "2018-03-01", "2020-05-01", "", "2019-02-02"],
+        "priority_date": ["2018-05-01", "2019-01-02", "2018-01-01", "2016-01-01",
+                          "2018-05-02", None, "2018-01-01", "2019-03-04"],
+        "grant_date": ["2021-02-02", "", "2022-02-02", "2021-01-05",
+                       "", "2022-02-03", "bad", None],
+        "application_number": ["US202016629734A", "US16/629,734", "US16629734", "EP1",
+                               "US16629734", "EP1", "", "KR1"],
+        "family_id": [" 甲族 ", "甲族", "甲族", "F1", "甲族", "F1", None, "F2"],
+        "ipc": ["H01M;B27B"] * 8,
+        "applicants": ["Acme"] * 8,
+    }, index=[10, 13, 15, 16, 18, 20, 35, 45]))
+
+
+@pytest.mark.parametrize("date_basis", ["publication", "filing", "priority", "grant"])
+@pytest.mark.parametrize("count_unit", ["publications", "applications", "families"])
+@pytest.mark.parametrize("chart_type", ["monthly", "yearly"])
+def test_exact_selector_and_review_bytes(date_basis, count_unit, chart_type):
+    store = _mixed_store()
+    options = dict(date_basis=date_basis, count_unit=count_unit, chart_type=chart_type,
+                   year_start=2018, year_end=2021, ipc_filter=["H01M"], applicant_filter="acme")
+    expected, members, meta = _legacy_selector(store, **options)
+    actual, groups, descriptors = select_trend_population(store, **options)
+    pd.testing.assert_frame_equal(actual, expected)
+    assert groups == members and list(groups) == list(members)
+    assert descriptors == meta
+
+    result = asyncio.run(tool_registry.get_tool("analyze_patent_trend").execute(store, **options))
+    aggregate = trend.compute_monthly_trend if chart_type == "monthly" else trend.compute_yearly_trend
+    assert result.data == aggregate(expected).data
+    if date_basis == "publication":
+        coverage, warnings = trend.audit_publication_time_coverage(expected)
+        assert result.result_metadata["time_coverage"] == coverage
+        assert result.warnings == warnings
+    else:
+        assert "time_coverage" not in result.result_metadata
+        assert result.warnings == ["非公开日期趋势按所选日期过滤；缺少真实分组 ID 或日期的单位已排除。"]
+    assert result.result_metadata["population_after_filters"] == len(expected)
+    assert {key: result.result_metadata[key] for key in meta} == meta
+    # Review signatures cover UTF-8 provenance, unlike ASCII-escaped membership.
+    source = {"result_type": result.result_type, "data": result.data, "provenance": {"id": "甲"}}
+    signed = {**source, "metadata": {
+        key: meta.get(key) for key in ("parameters", "scope", "evidence_bins", "sample_size",
+                                       "population_size", "date_basis", "count_unit")
+    }}
+    expected_digest = hashlib.sha256(json.dumps(
+        signed, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode()).hexdigest()
+    assert digest({**source, "result_metadata": result.result_metadata}) == expected_digest
 
 def population():
     frame=pd.DataFrame({"patent_number":["US1A1","US1B2","EP2A1","CN3A1"],"title":["battery"]*4,"abstract":["cell"]*4,"publication_date":["2020-01-01","2024-01-01","2021-02-01","2022-01-01"],"filing_date":["2018-03-01","2018-03-01","2019-04-01","2017-01-01"],"priority_date":["2017-01-01","2017-01-01","2017-02-01", ""],"grant_date":["","2024-01-01","", ""],"application_number":["US11111111","US11111111","EP222A", ""],"family_id":["F1","F1","F1", ""],"applicants":["Acme"]*4})
