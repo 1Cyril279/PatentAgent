@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Archive, CheckCircle2, Database, Loader2, UploadCloud } from "lucide-react";
 import { AcquisitionPanel } from "./AcquisitionPanel";
+import { SourceHub } from "../dataSources/SourceHub";
 import { bindSessionDataset, fetchDatasetVersions, fetchImport, loadData, updateDataset, uploadDataset } from "../../api";
 import type { DatasetImportStatus, DatasetRecord, DatasetVersion } from "../../types";
 import type { SourceFormat } from "../../api";
@@ -89,6 +90,7 @@ export function DatasetsPage({ datasets, activeSessionId, activeVersionId, onCha
     <div className="h-full overflow-y-auto p-5 md:p-8">
       <div className="mx-auto max-w-6xl space-y-6">
         <div><h1 className="text-2xl font-bold text-slate-900">{t("datasets.title")}</h1><p className="mt-1 text-sm text-slate-500">{t("datasets.subtitle")}</p></div>
+        <SourceHub changed={onChanged}/>
         <AcquisitionPanel onChanged={onChanged} onError={onError}/>
         <section className="grid gap-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:grid-cols-[1fr_360px]">
           <button type="button" onClick={() => inputRef.current?.click()} className="min-h-44 rounded-2xl border-2 border-dashed border-blue-200 bg-blue-50/50 p-6 text-center hover:border-blue-400">

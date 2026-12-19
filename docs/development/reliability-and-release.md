@@ -2,7 +2,7 @@
 
 ## 交付合同
 
-从正式提交及其发布压缩包，各在新目录启动一次。按[离线演示](../mentor-demo-guide.md)上传三条合成文献，绑定会话并检查两年的申请数、成员公开号与版本 ID。无需商业账号、模型密钥或本机专利库。运维范围为单机、单个后端进程。
+从正式提交及其发布压缩包，各在新目录启动一次。按[离线演示](../mentor-demo-guide.md)上传三条合成文献，绑定会话并检查两年的申请数、成员公开号与版本 ID。无需商业账号、模型密钥或本机专利库。支持单机工作台和可选的独立采集进程。升级前暂停订阅，切回工作台并确认后台退出。
 
 | 组件 | 运行约定 | 主要回归 |
 |---|---|---|
@@ -13,11 +13,11 @@
 
 ## 校验与升级
 
-在空目录中创建 `release/` 子目录，将 [V3.2 发布页](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.2)的 `PatentAgent-V3.2.tar.gz` 和 `PatentAgent-V3.2.sha256` 都保存到该子目录。校验文件记录的路径含 `release/`，请在其父目录执行以下命令。
+在空目录中创建 `release/` 子目录，将 [V3.3 发布页](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3)的 `PatentAgent-V3.3.tar.gz` 和 `PatentAgent-V3.3.sha256` 都保存到该子目录。校验文件记录的路径含 `release/`，请在其父目录执行以下命令。
 
 ```bash
-shasum -a 256 -c release/PatentAgent-V3.2.sha256 &&
-  tar -xzf release/PatentAgent-V3.2.tar.gz &&
+shasum -a 256 -c release/PatentAgent-V3.3.sha256 &&
+  tar -xzf release/PatentAgent-V3.3.tar.gz &&
   cd PatentAgent
 ```
 
@@ -29,7 +29,7 @@ shasum -a 256 -c release/PatentAgent-V3.2.sha256 &&
 
 - 明确关联到唯一版本，且登记目录、重读内容指纹和版本 ID 均匹配时补记完成。
 - 缺少已发布版本时标记 `failed/import_interrupted`，用户可重新上传。待核验目录、指纹不符、关联冲突时标记 `failed/import_recovery_conflict`。
-- 根据任务 ID 核对 `GET /api/imports/{id}`、数据集版本历史和对应源文件。保留冲突目录供人工比对。终态任务在重复启动时保持原结果。恢复不会外呼或自动重跑采集。
+- 根据任务 ID 核对 `GET /api/imports/{id}`、数据集版本历史和对应源文件。保留冲突目录供人工比对。终态任务在重复启动时保持原结果。文件导入恢复不会外呼。新版采集队列会恢复已授权任务，离线验收请使用空数据库。
 
 ## 开发检查
 
@@ -53,4 +53,4 @@ uv run --frozen --extra mcp python scripts/smoke_offline.py
 - 首次实施时记录 `git status --short`、`git diff --stat` 和 `git diff --cached --stat`。核对被入口引用的新源码和测试，逐项选择交付文件。从候选提交重新检出或使用 `git archive HEAD`。排除个人数据、数据库和本机开发缓存。
 - 发布负责人核对提交 SHA、完整质量门禁结果、制品 SHA-256 和浏览器记录。`V*` 标签触发构建，制品包含提交跟踪文件和前端构建产物。在全新目录解压，执行 README 的依赖安装、健康探测与浏览器验收；验收失败时 GitHub 发布步骤不会执行。[发布配置](../../.github/workflows/release.yml)
 - 发布记录列出候选 SHA、制品 SHA-256、实际运行命令、结果及未运行项。远端合并限制由仓库管理员设置。[分支保护现状](../../.github/branch-protection.md)
-- 需要回退时，停止当前服务，用此前已验收的应用归档和锁文件重新安装，再以原配置启动。保留原数据目录和 SQLite 副本，先在副本核对恢复与版本绑定。本轮复用既有数据库字段。
+- 需要回退时，停止当前服务，用此前已验收的应用归档和锁文件重新安装，再以原配置启动。保留原数据目录和 SQLite 副本，先在副本核对恢复与版本绑定。V3.3 新增 hub_ 表。请保留数据库和对应的数据目录副本，回退后核对未结算费用。

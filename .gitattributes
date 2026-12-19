@@ -1,0 +1,2 @@
+# The import manifest verifies exact bytes, including line endings.
+tests/fixtures/official_formats/*_sample.* text eol=lf

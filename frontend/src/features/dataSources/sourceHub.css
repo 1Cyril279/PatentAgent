@@ -1,0 +1,128 @@
+.source-hub {
+  font-size: 14px;
+  color: #334155;
+  overflow-wrap: anywhere;
+}
+.source-hub nav,
+.source-hub .hub-row,
+.source-hub article {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+.source-hub article,
+.source-hub nav {
+  border-bottom: 1px solid #e2e8f0;
+  padding-bottom: 12px;
+}
+.source-hub article {
+  justify-content: space-between;
+}
+.source-hub article .hub-row {
+  margin: 0;
+}
+.source-hub input:not([type="checkbox"]),
+.source-hub textarea,
+.source-hub select,
+.source-hub button,
+.source-hub .hub-upload {
+  border: 1px solid #cbd5e1;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: white;
+  max-width: 100%;
+}
+.source-hub button,
+.source-hub .hub-upload {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  font-weight: 500;
+}
+.source-hub button:hover,
+.source-hub button[aria-pressed="true"] {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+}
+.source-hub button.primary {
+  background: #1d4ed8;
+  color: white;
+  border-color: #1d4ed8;
+}
+.source-hub button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.source-hub small {
+  display: block;
+  margin: 5px 0;
+  color: #64748b;
+  font-size: 12px;
+}
+.source-hub .ok {
+  color: #047857;
+  background: #ecfdf5;
+  border-radius: 5px;
+  padding: 3px 6px;
+}
+.source-hub h3 {
+  font-weight: 600;
+  margin: 16px 0 8px;
+}
+.source-hub p {
+  margin: 12px 0;
+}
+.source-hub [role="alert"] {
+  padding: 10px;
+  color: #9f1239;
+  background: #fff1f2;
+  border-radius: 8px;
+}
+.source-hub .hub-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr));
+  margin: 16px 0;
+}
+.source-hub .hub-grid label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  min-width: 0;
+}
+.source-hub .hub-grid input,
+.source-hub select {
+  min-width: 0;
+}
+.source-hub textarea,
+.source-hub pre {
+  font: 12px/1.65 monospace;
+  min-height: 150px;
+  max-height: 350px;
+  overflow: auto;
+}
+.source-hub pre {
+  background: #f8fafc;
+  padding: 12px;
+  white-space: pre-wrap;
+}
+.source-hub .hub-result {
+  padding: 10px 16px;
+  background: #f8fafc;
+  border-radius: 12px;
+  max-height: 440px;
+  overflow: auto;
+}
+.source-hub summary {
+  cursor: pointer;
+  padding: 7px 0;
+  color: #1e40af;
+}
+.source-hub progress {
+  width: 100%;
+  accent-color: #0d9488;
+}

@@ -143,15 +143,20 @@ async def lifespan(fastapi_app: FastAPI):
     await recover_imports(runtime)
     await runtime.conversation_store.mark_inflight_interrupted()
     runtime.task_service = TaskService(runtime.conversation_store, resynthesize_turn)
+    from patent_agent.application.data_sources.hub import Hub
+    fastapi_app.state.source_hub = Hub(runtime)
+    scheduler = asyncio.create_task(fastapi_app.state.source_hub.loop())
     try:
         yield
     finally:
+        scheduler.cancel()
+        await asyncio.gather(scheduler, return_exceptions=True)
         await ProviderService(runtime).close_current()
         runtime.clear_ephemeral()
 
 
 app = FastAPI(
-    title="PatentAgent API", version="3.2",
+    title="PatentAgent API", version="3.3",
     description="可追溯的专利分析、流式 Agent 对话与报告导出",
     lifespan=lifespan,
 )
@@ -188,6 +193,8 @@ app.add_middleware(
 )
 app.add_middleware(TraceMiddleware)
 from patent_agent.api.routes.acquisitions import router as acquisitions_router
+from patent_agent.api.routes.source_hub import router as source_hub_router
+app.include_router(source_hub_router)
 app.include_router(acquisitions_router)
 app.include_router(datasets_router)
 app.include_router(tools_router)
@@ -853,7 +860,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     factory-created app does not share the singleton's mutable runtime state.
     """
     candidate = FastAPI(
-        title="PatentAgent API", version="3.2",
+        title="PatentAgent API", version="3.3",
         description="可追溯的专利分析、流式 Agent 对话与报告导出",
         lifespan=lifespan,
     )

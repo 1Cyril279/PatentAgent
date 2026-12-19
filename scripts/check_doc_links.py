@@ -4,7 +4,8 @@ import re
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-GUIDES = ("README.md", "docs/data-source-capabilities.md", "docs/mentor-demo-guide.md",
+GUIDES = ("README.en.md", "CHANGELOG.md", "docs/data-source-hub.md",
+          "docs/patent-data-integration-development.md", "README.md", "docs/data-source-capabilities.md", "docs/mentor-demo-guide.md",
           "docs/development/reliability-and-release.md", ".github/branch-protection.md")
 
 
@@ -12,7 +13,7 @@ def main():
     missing = []
     for guide in GUIDES:
         document = ROOT / guide
-        for target in re.findall(r"\]\(([^)\s]+)\)", document.read_text()):
+        for target in re.findall(r"\]\(([^)\s]+)\)", document.read_text(encoding="utf-8")):
             url = urlsplit(target)
             if url.scheme or url.netloc or not url.path:
                 continue

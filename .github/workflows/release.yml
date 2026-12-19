@@ -2,6 +2,8 @@ name: release-artifacts
 
 on:
   push:
+    branches: ["main"]
+    paths: ["docs/releases/V3.3.md"]
     tags: ["V*"]
 
 permissions:
@@ -9,6 +11,9 @@ permissions:
 
 jobs:
   verify-and-release:
+    if: startsWith(github.ref, 'refs/tags/') || github.event.head_commit.message == 'Release PatentAgent V3.3'
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'V3.3' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,20 +39,20 @@ jobs:
           mkdir -p release/PatentAgent
           git archive --format=tar HEAD | tar -x -C release/PatentAgent
           cp -R frontend/dist release/PatentAgent/frontend/dist
-          tar -czf "release/PatentAgent-${GITHUB_REF_NAME}.tar.gz" -C release PatentAgent
-          shasum -a 256 "release/PatentAgent-${GITHUB_REF_NAME}.tar.gz" > "release/PatentAgent-${GITHUB_REF_NAME}.sha256"
+          tar -czf "release/PatentAgent-${RELEASE_TAG}.tar.gz" -C release PatentAgent
+          shasum -a 256 "release/PatentAgent-${RELEASE_TAG}.tar.gz" > "release/PatentAgent-${RELEASE_TAG}.sha256"
       - name: Verify the archive that will be attached
         run: |
-          shasum -a 256 -c "release/PatentAgent-${GITHUB_REF_NAME}.sha256"
+          shasum -a 256 -c "release/PatentAgent-${RELEASE_TAG}.sha256"
           mkdir -p "$RUNNER_TEMP/release-smoke"
-          tar -xzf "release/PatentAgent-${GITHUB_REF_NAME}.tar.gz" -C "$RUNNER_TEMP/release-smoke"
+          tar -xzf "release/PatentAgent-${RELEASE_TAG}.tar.gz" -C "$RUNNER_TEMP/release-smoke"
           cd "$RUNNER_TEMP/release-smoke/PatentAgent"
           python3 scripts/check_doc_links.py
           uv sync --frozen --extra mcp --group dev
           (cd frontend && npm ci && npx --no-install playwright install --with-deps chromium)
           python3 scripts/smoke_offline.py
           printf 'Candidate commit %s\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-          shasum -a 256 "$GITHUB_WORKSPACE/release/PatentAgent-${GITHUB_REF_NAME}.tar.gz" >> "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 "$GITHUB_WORKSPACE/release/PatentAgent-${RELEASE_TAG}.tar.gz" >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -57,7 +62,10 @@ jobs:
             ${{ runner.temp }}/release-smoke/PatentAgent/frontend/test-results/
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          body_path: ${{ env.RELEASE_TAG == 'V3.3' && 'docs/releases/V3.3.md' || '' }}
           files: |
-            release/PatentAgent-${{ github.ref_name }}.tar.gz
-            release/PatentAgent-${{ github.ref_name }}.sha256
+            release/PatentAgent-${{ env.RELEASE_TAG }}.tar.gz
+            release/PatentAgent-${{ env.RELEASE_TAG }}.sha256
           generate_release_notes: true

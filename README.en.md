@@ -18,7 +18,7 @@ Import patent files, bind a dataset version to a session, and use 26 tools to st
 
 ## Quick start
 
-[Download V3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.2) · [Archive verification commands](docs/development/reliability-and-release.md#校验与升级) · [Changelog](CHANGELOG.md)
+[Download V3.3](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3) · [Archive verification commands](docs/development/reliability-and-release.md#校验与升级) · [Changelog](CHANGELOG.md)
 
 Before upgrading, stop the services and back up the data directory and SQLite session database. Reinstall dependencies as shown below.
 
@@ -83,6 +83,10 @@ In search results, patent details, and chart evidence, supported publication num
 
 ## Supported data sources
 
+Open **专利数据源管理** under Datasets or Settings to configure a source, verify a known sample and review the request budget before collecting data. V3.3 adds local search, SerpApi, BigQuery, PatSnap D009, REST and MCP connectors alongside EPO OPS. External coverage and fees require account verification. Scheduled runs store results locally. Publish a completed run to create an analysis dataset.
+
+Before upgrading, pause subscriptions, switch back to embedded mode, stop the server and back up the data directory and SQLite database. See the [data source guide](docs/data-source-hub.md) for credential handling, limits and recovery.
+
 | Source | How to use it | Scope |
 | --- | --- | --- |
 | Web of Science / Derwent | Upload tagged TXT exports. | Analyze supplied fields such as bibliographic metadata, classifications, and abstracts. |
@@ -100,7 +104,7 @@ The [Glama MCP directory](https://glama.ai/mcp/servers/1Cyril279/PatentAgent) li
 
 To let the agent choose tools based on a question, add a provider in **Settings**, enter the model and endpoint, then select **Save and connect**. With the trend sample bound, ask *Count applications by filing year* and check the actual tool parameters. A remote provider processes the question and the tool results used to answer it. Credentials stay in backend process memory and need to be entered again after a restart.
 
-V3.2 exposes **28 MCP tools**. Alongside the 26 tools shared with the web interface and agent, clients can [compare patents and export session reports](docs/mcp-quality.md). The November assessment predates these two additions. From the project root, start the stdio server with the bundled sample dataset.
+V3.3 exposes **28 MCP tools**. Alongside the 26 tools shared with the web interface and agent, clients can [compare patents and export session reports](docs/mcp-quality.md). The November assessment predates these two additions. From the project root, start the stdio server with the bundled sample dataset.
 
 ```bash
 MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py
