@@ -85,6 +85,8 @@ In search results, patent details, and chart evidence, supported publication num
 
 Open **专利数据源管理** under Datasets or Settings to configure a source, verify a known sample and review the request budget before collecting data. V3.3 adds local search, SerpApi, BigQuery, PatSnap D009, REST and MCP connectors alongside EPO OPS. External coverage and fees require account verification. Scheduled runs store results locally. Publish a completed run to create an analysis dataset.
 
+![V3.3 local search preview in Chinese. The query is demonstration, limited to US records and 100 results for a single run.](docs/images/source-hub.png)
+
 Before upgrading, pause subscriptions, switch back to embedded mode, stop the server and back up the data directory and SQLite database. See the [data source guide](docs/data-source-hub.md) for credential handling, limits and recovery.
 
 | Source | How to use it | Scope |

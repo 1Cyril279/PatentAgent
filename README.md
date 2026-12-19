@@ -83,6 +83,8 @@ bash start.sh
 
 在「数据集」或「设置」展开「专利数据源管理」，可以配置在线来源、测试样本、创建按号补全或批量任务、查看调用费用并发布数据集。默认不向外部接口发请求。详见[操作与部署说明](docs/data-source-hub.md)和[分阶段开发方案](docs/patent-data-integration-development.md)。
 
+![V3.3 本机数据检索预览。检索 demonstration，地区 US，最多 100 条，单次执行。](docs/images/source-hub.png)
+
 | 来源 | 使用方式 | 范围 |
 |---|---|---|
 | Web of Science / Derwent | 上传带字段标记的 TXT | 可从题录、分类、摘要等已提供字段分析 |
