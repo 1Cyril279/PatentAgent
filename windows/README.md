@@ -13,7 +13,7 @@
 在 Windows x64 的干净 Git 工作区根目录执行以下 PowerShell 命令。构建器打包专用虚拟环境中的所有依赖，请勿使用含有其他项目依赖的环境。
 
 ```powershell
-uv sync --python 3.13 --managed-python --frozen --no-dev --no-install-project
+uv sync --python 3.13 --managed-python --frozen --extra mcp --no-dev --no-install-project
 npm --prefix frontend ci
 npm --prefix frontend run build
 .venv/Scripts/python.exe windows/build.py
