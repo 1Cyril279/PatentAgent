@@ -3,17 +3,48 @@ name: release-artifacts
 on:
   push:
     branches: ["main"]
-    paths: ["docs/releases/V3.3.1.md"]
+    paths: ["docs/releases/V3.3.2.md"]
     tags: ["V*"]
 
 permissions:
   contents: write
 
 jobs:
+  windows:
+    if: startsWith(github.ref, 'refs/tags/') || github.event.head_commit.message == 'Release PatentAgent V3.3.2'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.30"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: uv sync --python 3.13 --managed-python --frozen --no-dev --no-install-project
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - name: Build and smoke test the Windows installer
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'V3.3.2' }}
+        run: |
+          .venv/Scripts/python.exe windows/build.py
+          if ($LASTEXITCODE) { exit 1 }
+          $exe = Get-Item -LiteralPath "dist/PatentAgent-$env:RELEASE_TAG-win-x64.exe"
+          $p = Start-Process $exe.FullName -ArgumentList '/extract build\smoke\app' -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode) { exit 1 }
+          build/smoke/app/python/python.exe -I -B windows/smoke.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/*.exe
+          compression-level: 0
   verify-and-release:
-    if: startsWith(github.ref, 'refs/tags/') || github.event.head_commit.message == 'Release PatentAgent V3.3.1'
+    needs: windows
     env:
-      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'V3.3.1' }}
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'V3.3.2' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,12 +91,17 @@ jobs:
           path: |
             ${{ runner.temp }}/release-smoke/PatentAgent/frontend/offline-service.log
             ${{ runner.temp }}/release-smoke/PatentAgent/frontend/test-results/
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: release
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
-          body_path: ${{ env.RELEASE_TAG == 'V3.3.1' && 'docs/releases/V3.3.1.md' || '' }}
+          body_path: ${{ env.RELEASE_TAG == 'V3.3.2' && 'docs/releases/V3.3.2.md' || '' }}
           files: |
+            release/PatentAgent-${{ env.RELEASE_TAG }}-win-x64.exe
             release/PatentAgent-${{ env.RELEASE_TAG }}.tar.gz
             release/PatentAgent-${{ env.RELEASE_TAG }}.sha256
           generate_release_notes: true

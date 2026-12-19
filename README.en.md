@@ -18,7 +18,7 @@ Import patent files, bind a dataset version to a session, and use 26 tools to st
 
 ## Quick start
 
-[Download V3.3.1](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.1) · [Archive verification commands](docs/development/reliability-and-release.md#校验与升级) · [Changelog](CHANGELOG.md)
+[Download V3.3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.2) · [Archive verification commands](docs/development/reliability-and-release.md#校验与升级) · [Changelog](CHANGELOG.md)
 
 Before upgrading, stop the services and back up the data directory and SQLite session database. Reinstall dependencies as shown below.
 

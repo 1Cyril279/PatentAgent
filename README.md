@@ -18,9 +18,13 @@
 
 ## 快速开始
 
-[下载 V3.3.1](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.1) · [校验并解压应用包](docs/development/reliability-and-release.md#校验与升级) · [更新日志](CHANGELOG.md)
+[下载 V3.3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.2) · [校验并解压应用包](docs/development/reliability-and-release.md#校验与升级) · [更新日志](CHANGELOG.md)
 
-从旧版升级时，先停止服务，备份数据目录和 SQLite 会话库，再按下方命令重新安装依赖。
+**Windows 10/11 x64** 可在 [Releases](https://github.com/1Cyril279/PatentAgent/releases/latest) 中查找以 `-win-x64.exe` 结尾的安装包。双击安装后，从桌面或开始菜单打开 PatentAgent。浏览器会自动打开工作台。使用期间请保留启动窗口，关闭它会停止本地服务。
+
+启动窗口每次打开都会检查 GitHub 稳定版。保存工作后，点击「一键更新并重启」即可下载并校验安装包。断网仍可使用本地功能。程序安装在 `%LOCALAPPDATA%\PatentAgent\app`，同级的 `my_patents` 和 `.patentagent` 保存专利数据与会话。安装版不会自动迁移源码版数据。[构建、发布与卸载说明](windows/README.md)
+
+**源码安装** 从旧版升级时，先停止服务，备份数据目录和 SQLite 会话库，再按下方命令重新安装依赖。
 
 准备 **Python 3.11–3.13、uv、Node.js 22.x（至少 22.13）或 20.x（至少 20.19）、npm、Bash 和 curl**。首次安装需要访问软件包源。以下命令适用于 Bash 环境，已下载源码包的用户从解压后的项目根目录执行第二段即可。
 
