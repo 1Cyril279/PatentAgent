@@ -17,8 +17,10 @@ class CanonicalJsonlAdapter(PatentAdapter):
         except (ValueError, OSError, StopIteration, AttributeError): return False
 
     def parse_file(self, filepath):
+        return list(self.iter_file(filepath))
+
+    def iter_file(self, filepath):
         self._reset_parse_diagnostics()
-        records = []
         with open(filepath, encoding="utf-8") as handle:
             for index, line in enumerate(handle, 1):
                 if not line.strip(): continue
@@ -33,8 +35,7 @@ class CanonicalJsonlAdapter(PatentAdapter):
                     identity = normalized_document_number(record.patent_number)
                     if record.record_type != "publication" or not identity or not record.normalized_patent_number or record.normalized_patent_number != identity:
                         raise ValueError("canonical publication identity mismatch")
-                    records.append(record)
+                    yield record
                     self.parse_diagnostics["succeeded"] += 1
                 except ValueError:
                     self._record_parse_issue(filepath=filepath,record_id=str(index),location=f"line:{index}",code="canonical_invalid",message="Invalid canonical record",sample=line)
-        return records

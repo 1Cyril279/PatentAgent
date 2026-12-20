@@ -62,10 +62,44 @@ class PatentDatasetImporter:
         root = Path(input_dir).resolve()
         if not root.is_dir():
             return [], ImportReport(warnings=[f"数据目录不存在: {root}"]), None
+        parsed: list[PatentRecord] = []
+        report, manifest = self._scan(root, source_format, parsed)
+        publications = [r for r in parsed if r.patent_number and r.record_type == "publication"]
+        application_evidence = [r for r in parsed if not r.patent_number or r.record_type == "application_evidence"]
+        # Keep all application-level evidence replayable even when it has no matching document.
+        report.application_evidence = [r.model_dump(mode="json") for r in application_evidence]
+        report.application_evidence_count = len(application_evidence)
+        by_application = defaultdict(list)
+        for publication in publications:
+            by_application[normalized_application_number(publication.application_number)].append(publication)
+        for evidence in application_evidence:
+            application = normalized_application_number(evidence.application_number)
+            if application:
+                for publication in by_application.get(application, []):
+                    attach_evidence(publication, evidence)
+        merged, duplicates, conflicts = merge_patent_records(publications)
+        report.records_parsed = len(parsed)
+        report.records_imported = len(merged)
+        report.duplicates_merged = duplicates
+        report.field_conflicts = conflicts
+        report.field_coverage = _field_coverage(merged)
+        report.language_distribution = _language_distribution(merged)
+        adapters_seen = {
+            record.provenance.source.adapter
+            for record in parsed if record.provenance is not None
+        }
+        truncated = sum(
+            item.truncated
+            for record in merged
+            for item in [*record.localized_titles, *record.localized_abstracts]
+        )
+        self.finish_report(root, report, adapters_seen, truncated)
+        return merged, report, manifest
+
+    def _scan(self, root, source_format, parsed=None, stage=None):
         manifest = self._load_manifest(root)
         file_specs = self._file_specs(root, manifest, source_format)
         report = ImportReport(files_seen=len(file_specs))
-        parsed: list[PatentRecord] = []
         formats_seen: set[str] = set()
         for path, declared_format, expected_hash, detection_method in file_specs:
             if expected_hash:
@@ -86,19 +120,30 @@ class PatentDatasetImporter:
                 method=detection_method, matched=True,
             ))
             formats_seen.add(resolved_format)
+            if stage is not None and not hasattr(adapter, "iter_file") and path.stat().st_size > 32 * 2**20:
+                raise ValueError(f"{path.name} 超过非流式格式 32 MiB 上限，请拆分文件")
             try:
-                records = adapter.parse_file(str(path))
-                if manifest is not None:
-                    self._apply_manifest_metadata(records, manifest)
-                parsed.extend(records)
+                if stage is None:
+                    records = adapter.parse_file(str(path))
+                    if manifest is not None:
+                        self._apply_manifest_metadata(records, manifest)
+                    parsed.extend(records)
+                    count = len(records)
+                else:
+                    count = 0
+                    for record in getattr(adapter, "iter_file", adapter.parse_file)(str(path)):
+                        if manifest is not None:
+                            self._apply_manifest_metadata([record], manifest)
+                        stage.add(record)
+                        count += 1
                 diagnostics = getattr(adapter, "parse_diagnostics", None) or {
-                    "expected": len(records), "detected": len(records),
-                    "succeeded": len(records), "failed": 0, "skipped": 0,
+                    "expected": count, "detected": count,
+                    "succeeded": count, "failed": 0, "skipped": 0,
                     "issues": [],
                 }
-                expected = int(diagnostics.get("expected", diagnostics.get("detected", len(records))))
-                detected = int(diagnostics.get("detected", len(records)))
-                succeeded = int(diagnostics.get("succeeded", len(records)))
+                expected = int(diagnostics.get("expected", diagnostics.get("detected", count)))
+                detected = int(diagnostics.get("detected", count))
+                succeeded = int(diagnostics.get("succeeded", count))
                 failed = int(diagnostics.get("failed", 0))
                 skipped = int(diagnostics.get("skipped", 0))
                 if succeeded + failed + skipped != detected:
@@ -115,6 +160,8 @@ class PatentDatasetImporter:
                     for issue in diagnostics.get("issues", [])
                 )
             except Exception as exc:
+                if stage is not None:
+                    raise
                 report.records_expected += 1
                 report.records_detected += 1
                 report.records_failed += 1
@@ -123,53 +170,20 @@ class PatentDatasetImporter:
                     message=f"{type(exc).__name__}: {exc}", sample_hash=_sha256(path),
                 ))
 
-        publications = [r for r in parsed if r.patent_number and r.record_type == "publication"]
-        application_evidence = [r for r in parsed if not r.patent_number or r.record_type == "application_evidence"]
-        # Keep all application-level evidence replayable even when it has no matching document.
-        report.application_evidence = [r.model_dump(mode="json") for r in application_evidence]
-        report.application_evidence_count = len(application_evidence)
-        by_application = defaultdict(list)
-        for publication in publications:
-            by_application[normalized_application_number(publication.application_number)].append(publication)
-        for evidence in application_evidence:
-            application = normalized_application_number(evidence.application_number)
-            if application:
-                for publication in by_application.get(application, []):
-                    side = PatentRecord(patent_number="", title="", abstract="",
-                        legal_events=deepcopy(evidence.legal_events),
-                        legal_status=evidence.legal_status, legal_status_as_of=evidence.legal_status_as_of,
-                        jurisdiction=evidence.jurisdiction, language=publication.language,
-                        claims_structure_status=publication.claims_structure_status,
-                        claims_source=publication.claims_source, provenance=evidence.provenance,
-                        source_record_id=evidence.source_record_id, field_provenance=deepcopy(evidence.field_provenance),
-                        current_rights_holder_parties=deepcopy(evidence.current_rights_holder_parties))
-                    _merge_into(publication, side)
-        merged, duplicates, conflicts = merge_patent_records(publications)
         report.source_formats = sorted(formats_seen)
-        report.records_parsed = len(parsed)
-        report.records_imported = len(merged)
-        report.duplicates_merged = duplicates
-        report.field_conflicts = conflicts
-        report.field_coverage = _field_coverage(merged)
-        report.language_distribution = _language_distribution(merged)
+        return report, manifest
+
+    def finish_report(self, root, report, adapters_seen, truncated):
+        conflicts = report.field_conflicts
         report.parse_rate = round(
             report.records_succeeded / report.records_detected, 4,
         ) if report.records_detected else 0.0
-        adapters_seen = {
-            record.provenance.source.adapter
-            for record in parsed if record.provenance is not None
-        }
         report.source_capabilities = {
             name: SOURCE_CAPABILITIES.get(name, SourceCapabilities())
             for name in sorted(adapters_seen)
         }
         if conflicts:
             report.warnings.append(f"跨来源合并发现 {conflicts} 个字段冲突；已保留来源和冲突值。")
-        truncated = sum(
-            item.truncated
-            for record in merged
-            for item in [*record.localized_titles, *record.localized_abstracts]
-        )
         if truncated:
             report.warnings.append(f"有 {truncated} 个超大多语言文本字段已按安全上限截断。")
         if report.field_coverage.get("claims", 0) == 0:
@@ -182,7 +196,6 @@ class PatentDatasetImporter:
         ]
         if quarantined:
             report.quarantine_path = self._write_quarantine(root, quarantined, report)
-        return merged, report, manifest
 
     @staticmethod
     def _write_quarantine(
@@ -292,15 +305,18 @@ def _sha256(path: Path) -> str:
 def _field_coverage(records: list[PatentRecord]) -> dict[str, float]:
     if not records:
         return {}
-    fields = (
-        "patent_number", "application_number", "title", "abstract", "claims",
-        "description", "ipc_codes", "cpc_codes", "backward_citations",
-        "family_id", "family_members", "legal_events", "legal_status",
-    )
+    fields = COVERAGE_FIELDS
     return {
         field: round(sum(bool(getattr(record, field)) for record in records) / len(records), 4)
         for field in fields
     }
+
+
+COVERAGE_FIELDS = (
+        "patent_number", "application_number", "title", "abstract", "claims",
+        "description", "ipc_codes", "cpc_codes", "backward_citations",
+        "family_id", "family_members", "legal_events", "legal_status",
+    )
 
 
 def _language_distribution(records: list[PatentRecord]) -> dict[str, int]:
@@ -316,3 +332,15 @@ def _within_root(path: Path, root: Path) -> None:
         path.resolve().relative_to(root)
     except ValueError as exc:
         raise ValueError(f"导入路径越界: {path.name}") from exc
+
+
+def attach_evidence(publication, evidence):
+    side = PatentRecord(patent_number="", title="", abstract="",
+        legal_events=deepcopy(evidence.legal_events),
+        legal_status=evidence.legal_status, legal_status_as_of=evidence.legal_status_as_of,
+        jurisdiction=evidence.jurisdiction, language=publication.language,
+        claims_structure_status=publication.claims_structure_status,
+        claims_source=publication.claims_source, provenance=evidence.provenance,
+        source_record_id=evidence.source_record_id, field_provenance=deepcopy(evidence.field_provenance),
+        current_rights_holder_parties=deepcopy(evidence.current_rights_holder_parties))
+    _merge_into(publication, side)

@@ -29,15 +29,11 @@ class WoSAdapter(PatentAdapter):
             return False
 
     def parse_file(self, filepath: str) -> list[FullPatent]:
+        return list(self.iter_file(filepath))
+
+    def iter_file(self, filepath):
         miner = PatentMiner(input_dir=os.path.dirname(filepath))
-        # Use existing parse_txt which returns DataFrame
-        df = miner.parse_txt(filepath)
-        self.parse_diagnostics = miner.last_parse_diagnostics
-        if df.empty:
-            return []
-        # Convert DataFrame rows to FullPatent
-        patents = []
-        for _, row in df.iterrows():
+        for row in miner.iter_txt(filepath):
             patent_number = str(row.get('patent_number', ''))
             jurisdiction, _, kind_code = split_publication_number(patent_number)
             source_record_id = str(row.get('source_record_id', ''))
@@ -90,8 +86,8 @@ class WoSAdapter(PatentAdapter):
                     ).hexdigest(),
                 ),
             )
-            patents.append(fp)
-        return patents
+            yield fp
+        self.parse_diagnostics = miner.last_parse_diagnostics
 
 
 def _split(val) -> list[str]:

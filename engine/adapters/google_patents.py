@@ -39,8 +39,10 @@ class GooglePatentsExportAdapter(PatentAdapter):
             return False
 
     def parse_file(self, filepath: str) -> list[PatentRecord]:
+        return list(self.iter_file(filepath))
+
+    def iter_file(self, filepath):
         self._reset_parse_diagnostics()
-        records: list[PatentRecord] = []
         with open(filepath, "r", encoding="utf-8-sig") as handle:
             for line_number, line in enumerate(handle, 1):
                 if not line.strip():
@@ -49,7 +51,7 @@ class GooglePatentsExportAdapter(PatentAdapter):
                 self.parse_diagnostics["detected"] += 1
                 try:
                     payload = json.loads(line)
-                    records.append(self._parse_row(payload, filepath, line_number))
+                    yield self._parse_row(payload, filepath, line_number)
                     self.parse_diagnostics["succeeded"] += 1
                 except Exception as exc:
                     self._record_parse_issue(
@@ -57,7 +59,6 @@ class GooglePatentsExportAdapter(PatentAdapter):
                         location=f"line:{line_number}", code="record_parse_failed",
                         message=f"{type(exc).__name__}: {exc}", sample=line,
                     )
-        return records
 
     def _parse_row(self, row: dict[str, Any], filepath: str, line_number: int) -> PatentRecord:
         publication = str(row.get("publication_number") or "").strip()

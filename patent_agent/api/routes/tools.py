@@ -1,6 +1,7 @@
 """Transport-only routes for the shared analysis tool protocol."""
 
 import asyncio
+from tools.runtime import ResourceLimitError
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -94,7 +95,7 @@ def tools_catalog(dataset, unavailable_reason="尚未加载数据"):
 @router.get("/tools")
 async def list_tools(container: AppContainer = Depends(get_container), session_id: str | None = None):
     dataset = await resolve_dataset(container, session_id)
-    return tools_catalog(dataset, "会话未绑定数据集" if session_id is not None else "尚未加载数据")
+    return await asyncio.to_thread(tools_catalog, dataset, "会话未绑定数据集" if session_id is not None else "尚未加载数据")
 
 
 @router.get("/capabilities")
@@ -106,7 +107,7 @@ async def list_capabilities(container: AppContainer = Depends(get_container), se
         statuses = []
         for name in definition["tool_names"]:
             tool = tools[name]
-            availability = tool.availability(dataset) if dataset is not None else {
+            availability = await asyncio.to_thread(tool.availability, dataset) if dataset is not None else {
                 "available": False, "reason": "会话未绑定数据集" if session_id is not None else "尚未加载数据",
             }
             statuses.append({"name": name, **availability})
@@ -151,7 +152,7 @@ async def run_tool(
             raise HTTPException(409, "source_execution_unavailable")
         execution = await container.conversation_store.get_execution_evidence(req.source_execution_id)
         try:
-            params, source_info = bind_review(tool_name, execution, req.session_id, dataset.snapshot(), req.source_digest, params)
+            params, source_info = bind_review(tool_name, execution, req.session_id, await asyncio.to_thread(dataset.snapshot), req.source_digest, params)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
     try:
@@ -163,6 +164,10 @@ async def run_tool(
         service = container.tool_execution_service or ToolExecutionService()
         container.tool_execution_service = service
         result = await service.run_tool(tool, dataset, params)
+    except TimeoutError as exc:
+        raise HTTPException(504, str(exc)) from exc
+    except ResourceLimitError:
+        raise
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
@@ -184,18 +189,19 @@ async def run_tool(
     if container.conversation_store is None:
         raise HTTPException(503, "会话存储尚未初始化")
     repo = container.conversation_store
-    fingerprint = dataset.dataset_fingerprint()
+    snapshot = await asyncio.to_thread(dataset.snapshot)
+    fingerprint = snapshot.content_hash
     if source_info:
         current = await repo.get_session(req.session_id)
-        if current.get("dataset_version_id") != dataset.snapshot().version_id:
+        if current.get("dataset_version_id") != snapshot.version_id:
             raise HTTPException(409, "source_dataset_changed")
     await repo.ensure_session(
         req.session_id, fingerprint,
-        dataset_version_id=dataset.snapshot().version_id,
+        dataset_version_id=snapshot.version_id,
     )
     turn_id = await repo.start_turn(
         req.session_id, "", origin="quick_tool",
-        dataset_version_id=dataset.snapshot().version_id,
+        dataset_version_id=snapshot.version_id,
         trace_id=current_trace_id(),
     )
     execution_id = f"quick_{tool_name}_{datetime.now().strftime('%Y%m%d%H%M%S%f')}"

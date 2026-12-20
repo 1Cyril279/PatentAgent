@@ -27,10 +27,14 @@ class DatasetImportService:
     """Import official files into the one DatasetView used by all tools."""
 
     def __init__(self, importer: PatentDatasetImporter | None = None):
-        self._importer = importer or PatentDatasetImporter()
+        self._importer = importer
+
+    def load_columnar(self, input_dir, source_format="auto", check=lambda: None, batch_size=4096):
+        from engine.adapters.staging import import_columnar
+        return import_columnar(self._importer or PatentDatasetImporter(), input_dir, source_format, check, batch_size)
 
     def load(self, input_dir: str, source_format: SourceFormat = "auto") -> PatentDataStore:
-        records, report, _manifest = self._importer.import_directory(input_dir, source_format)
+        records, report, _manifest = (self._importer or PatentDatasetImporter()).import_directory(input_dir, source_format)
         frame = PatentAdapter._patents_to_dataframe(records)
         store = PatentDataStore(source_dir=input_dir)
         if not frame.empty:
@@ -46,6 +50,7 @@ class DatasetImportService:
 class DatasetCatalog:
     def summary(self, store: PatentDataStore) -> dict[str, Any]:
         summary = store.get_summary()
+        audit = store.audit()
         return {
             "total_patents": summary.total_patents,
             "year_range": list(summary.year_range),
@@ -54,8 +59,8 @@ class DatasetCatalog:
                 {"name": name, "count": count}
                 for name, count in summary.top_applicants
             ],
-            "dataset_snapshot": store.snapshot().model_dump(mode="json"),
-            **store.audit(),
+            "dataset_snapshot": store.snapshot(audit=audit).model_dump(mode="json"),
+            **audit,
         }
 
 

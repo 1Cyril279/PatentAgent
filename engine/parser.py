@@ -125,16 +125,28 @@ class PatentMiner:
         """解析 WoS 文件为 DataFrame。Phase 3 增强: 新增 inventors, priority_info,
         derwent_classes, cited_refs, family_details 列。
         v2.1: 直接在解析时计算 year 列，避免 prepare_patent_df 重解析日期。"""
+        return pd.DataFrame(self.iter_txt(filepath))
+
+    @staticmethod
+    def _records(stream):
+        lines = []
+        for line in stream:
+            if line == "ER\n":
+                yield "".join(lines).removesuffix("\n")
+                lines.clear()
+            else:
+                lines.append(line)
+        yield "".join(lines)
+
+    def iter_txt(self, filepath):
         fname = os.path.basename(filepath)
-        patents = []
         diagnostics = {
             "expected": 0, "detected": 0, "succeeded": 0,
             "failed": 0, "skipped": 0, "issues": [],
         }
         try:
             with open(filepath, 'r', encoding='utf-8') as f:
-                content = f.read()
-                records = content.split('\nER\n')
+                records = self._records(f)
 
                 for position, record in enumerate(records, 1):
                     stripped = record.strip()
@@ -176,7 +188,7 @@ class PatentMiner:
                         data['non_patent_references'] = '\n'.join(
                             data.get('non_patent_references', [])
                         )
-                        patents.append(data)
+                        yield data
                         diagnostics["succeeded"] += 1
                     except Exception as exc:
                         diagnostics["failed"] += 1
@@ -199,7 +211,6 @@ class PatentMiner:
             })
 
         self.last_parse_diagnostics = diagnostics
-        return pd.DataFrame(patents)
 
     def _record_to_dict(self, record: str) -> dict:
         """将单条专利记录解析为字段字典（所有字段为 Python 原生类型）"""
@@ -436,8 +447,7 @@ class PatentMiner:
         results = []
         try:
             with open(filepath, 'r', encoding='utf-8') as f:
-                content = f.read()
-                records = content.split('\nER\n')
+                records = self._records(f)
 
                 for record in records:
                     if (not record.strip() or record.startswith('FN ') or

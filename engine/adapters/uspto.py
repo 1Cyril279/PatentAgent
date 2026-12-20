@@ -60,11 +60,11 @@ class USPTOGrantXmlAdapter(PatentAdapter):
             return False
 
     def parse_file(self, filepath: str) -> list[PatentRecord]:
+        return list(self.iter_file(filepath))
+
+    def iter_file(self, filepath):
         self._reset_parse_diagnostics()
-        with open(filepath, "rb") as handle:
-            raw = handle.read()
-        chunks = re.split(br"(?=<\?xml\s)", raw)
-        records: list[PatentRecord] = []
+        chunks = self._documents(filepath)
         for index, chunk in enumerate(chunks, 1):
             if not chunk.strip():
                 continue
@@ -97,7 +97,7 @@ class USPTOGrantXmlAdapter(PatentAdapter):
             self.parse_diagnostics["detected"] += len(grant_nodes)
             for grant_position, grant in enumerate(grant_nodes, 1):
                 try:
-                    records.append(self._parse_grant(grant, filepath, index, chunk))
+                    yield self._parse_grant(grant, filepath, index, chunk)
                     self.parse_diagnostics["succeeded"] += 1
                 except Exception as exc:
                     self._record_parse_issue(
@@ -107,7 +107,23 @@ class USPTOGrantXmlAdapter(PatentAdapter):
                         code="record_parse_failed",
                         message=f"{type(exc).__name__}: {exc}", sample=chunk,
                     )
-        return records
+
+    @staticmethod
+    def _documents(filepath):
+        # Keep the XML declaration in each document, including when split across blocks.
+        pending = b""
+        initial = True
+        with open(filepath, "rb") as handle:
+            while block := handle.read(1024 * 1024):
+                pieces = re.split(br"(?=<\?xml\s)", pending + block)
+                if not initial and not pieces[0]:
+                    pieces.pop(0)
+                initial = False
+                pending = pieces.pop()
+                yield from pieces
+                if len(pending) > 64 * 2**20:
+                    raise ValueError("单份 XML 文档超过 64 MiB，请按文档拆分")
+        yield pending
 
     def _parse_grant(self, root: ET.Element, filepath: str, index: int, raw: bytes) -> PatentRecord:
         publication_ref = _first(root, "publication-reference")

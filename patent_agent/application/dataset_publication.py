@@ -32,7 +32,7 @@ async def _complete(db, ident, dataset_id, version, count, metrics):
 
 async def publish_dataset(container, store, source_root, dataset_id, name, import_id=""):
     repo = container.conversation_store
-    snapshot = store.snapshot().model_dump(mode="json")
+    snapshot = (await asyncio.to_thread(store.snapshot)).model_dump(mode="json")
     version = snapshot["version_id"]
     destination = _destination(container.settings.data_root, dataset_id, version)
     metrics = {}
@@ -66,7 +66,7 @@ async def publish_dataset(container, store, source_root, dataset_id, name, impor
                 store._dataset_id_override = dataset_id
                 store._version_id_override = version
                 await repo.write_dataset_snapshot(db, {
-                    **store.snapshot().model_dump(mode="json"), "name": name,
+                    **snapshot, "dataset_id": dataset_id, "sources": [str(destination)], "name": name,
                     "storage_path": str(destination), "source_root": str(destination),
                     "import_id": import_id, "import_report": store._import_report,
                 })
@@ -82,7 +82,7 @@ async def publish_dataset(container, store, source_root, dataset_id, name, impor
 
     if moved:
         if container.dataset_runtime:
-            container.dataset_runtime.register(store)
+            container.dataset_runtime.register(store, version)
         container.store = store
     return version, dataset_id, bool(rows)
 
@@ -94,7 +94,12 @@ def _verify_source(container, record):
     adapter = record["adapter"]
     if adapter not in {"wos_dii", "google_patents_jsonl", "uspto_grant_xml", "uspto_file_wrapper_json", "canonical_jsonl"}:
         adapter = "auto"
-    snapshot = container.dataset_service.load(str(source), adapter).snapshot()
+    report = json.loads(record["import_report_json"] or "{}")
+    if report.get("column_manifest_sha256"):
+        from storage.columnar import ParquetStore
+        snapshot = ParquetStore.open(source, report).snapshot()
+    else:
+        snapshot = container.dataset_service.load(str(source), adapter).snapshot()
     if (snapshot.content_hash, snapshot.version_id, snapshot.fingerprint_scheme) != (
         record["content_hash"], record["id"], record["fingerprint_scheme"],
     ):

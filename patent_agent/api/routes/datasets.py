@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
+import threading
 from pathlib import Path
 from uuid import uuid4
 
@@ -21,7 +22,7 @@ from storage.dataset_manifest import inspect_dii_batches
 
 router = APIRouter(prefix="/api", tags=["datasets"])
 
-_ALLOWED_EXTENSIONS = {".txt", ".jsonl", ".json", ".xml"}
+_ALLOWED_EXTENSIONS = {".txt", ".jsonl", ".ndjson", ".json", ".xml"}
 _SOURCE_FORMATS = {
     "auto", "wos_dii", "google_patents_jsonl", "uspto_grant_xml",
     "uspto_file_wrapper_json", "canonical_jsonl",
@@ -44,23 +45,25 @@ async def data_load(req: LoadRequest, container: AppContainer = Depends(get_cont
     service = container.dataset_service or DatasetImportService()
     container.dataset_service = service
     try:
-        container.store = service.load(input_dir, req.source_format)
+        store = await asyncio.to_thread(service.load, input_dir, req.source_format)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    container.store._load_diagnostics = inspect_dii_batches(
-        input_dir, len(container.store.get_all()),
+    store._load_diagnostics = await asyncio.to_thread(
+        inspect_dii_batches, input_dir, store.record_count,
     )
+    summary = await asyncio.to_thread(DatasetCatalog().summary, store)
     await _repo(container).upsert_dataset_snapshot(
         {
-            **container.store.snapshot().model_dump(mode="json"),
+            **summary["dataset_snapshot"],
             "storage_path": input_dir,
             "source_root": input_dir,
         },
     )
+    container.store = store
     if container.dataset_runtime:
-        container.dataset_runtime.register(container.store)
+        container.dataset_runtime.register(store, summary["dataset_snapshot"]["version_id"])
     return {
-        **DatasetCatalog().summary(container.store),
+        **summary,
         "datasets": dataset_inventory(container.settings.data_root),
         "trace_id": current_trace_id(),
     }
@@ -78,11 +81,13 @@ def dataset_summary_payload(container: AppContainer, dataset):
 
 @router.get("/data/summary")
 async def data_summary(container: AppContainer = Depends(get_container), session_id: str | None = None):
-    return dataset_summary_payload(container, await resolve_dataset(container, session_id))
+    return await asyncio.to_thread(dataset_summary_payload, container, await resolve_dataset(container, session_id))
 
 
 @router.get("/datasets")
-async def list_datasets(container: AppContainer = Depends(get_container)):
+async def list_datasets(container: AppContainer = Depends(get_container), *, compact: bool = False):
+    if compact:
+        return {"datasets": await _repo(container).list_dataset_summaries(), "trace_id": current_trace_id()}
     versions = await _repo(container).list_dataset_versions()
     grouped: dict[str, dict] = {}
     for version in versions:
@@ -100,10 +105,7 @@ async def list_datasets(container: AppContainer = Depends(get_container)):
 
 @router.get("/datasets/{dataset_id}/versions")
 async def list_dataset_versions(dataset_id: str, container: AppContainer = Depends(get_container)):
-    versions = [
-        item for item in await _repo(container).list_dataset_versions()
-        if item["dataset_id"] == dataset_id
-    ]
+    versions = await _repo(container).list_dataset_versions(dataset_id)
     if not versions:
         raise HTTPException(404, "数据集不存在")
     return {"dataset_id": dataset_id, "versions": versions, "trace_id": current_trace_id()}
@@ -217,7 +219,8 @@ async def _process_upload(
         await repo.update_import(import_id, status="parsing", metrics_json=metrics)
         service = container.dataset_service or DatasetImportService()
         container.dataset_service = service
-        store = await asyncio.to_thread(service.load, str(source_root), source_format)
+        loader = service.load_columnar if metrics.get("bytes_received", 0) > 32 * 2**20 else service.load
+        store = await asyncio.to_thread(loader, str(source_root), source_format)
         if store.is_empty and not store._import_report.get("application_evidence"):
             report = store.audit().get("import_report", {})
             issues = report.get("issues", [])
@@ -237,3 +240,107 @@ async def _process_upload(
             )
         except Exception:
             pass
+
+
+@router.post("/datasets/directory-imports", status_code=202)
+async def import_directory(req: LoadRequest, background_tasks: BackgroundTasks,
+                           container: AppContainer = Depends(get_container)):
+    root = container.settings.data_root.resolve()
+    try:
+        path = Path(validate_input_dir(req.input_dir, root))
+        if not path.is_dir() or any(part.startswith(".") for part in path.relative_to(root).parts):
+            raise ValueError("请选择允许目录下的原始专利数据目录")
+    except ValueError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    if len(container.directory_jobs) >= 4:
+        raise HTTPException(429, "导入队列已满，请稍后重试")
+    ident = f"import_{uuid4().hex}"
+    dataset_id = f"dataset_{uuid4().hex}"
+    stage = root / ".patentagent" / "uploads" / ident
+    if stage.resolve() != stage:
+        raise HTTPException(403, "临时目录路径无效")
+    cancel = threading.Event()
+    container.directory_jobs[ident] = cancel
+    try:
+        await _repo(container).create_import(ident, str(stage / "source"), {
+            "dataset_id": dataset_id, "source_format": req.source_format,
+            "name": path.name, "stage": "queued", "progress": 0,
+        })
+    except BaseException:
+        container.directory_jobs.pop(ident, None)
+        raise
+    background_tasks.add_task(_directory_worker, container, path, stage, ident,
+                              dataset_id, req.source_format, cancel)
+    return {"import_id": ident, "dataset_id": dataset_id, "status": "queued",
+            "trace_id": current_trace_id()}
+
+
+@router.post("/imports/{import_id}/cancel")
+async def cancel_import(import_id: str, container: AppContainer = Depends(get_container)):
+    flag = container.directory_jobs.get(import_id)
+    if flag is None:
+        raise HTTPException(409, "没有可取消的目录导入任务")
+    flag.set()
+    return {"import_id": import_id, "status": "cancelling"}
+
+
+def _stage_directory(path, source, check):
+    from engine.adapters.importer import PatentDatasetImporter
+    check()
+    source.mkdir(parents=True, exist_ok=False)
+    manifest = PatentDatasetImporter._load_manifest(path)
+    paths = [item[0] for item in PatentDatasetImporter()._file_specs(path, manifest, "auto")]
+    paths.extend(path / name for name in ("patentagent-import.json", "manifest.json")
+                 if (path / name).is_file())
+    for src in dict.fromkeys(paths):
+        check()
+        if src.suffix.lower() not in _ALLOWED_EXTENSIONS:
+            continue
+        rel = src.relative_to(path)
+        if src.resolve() != src or any(part.startswith(".") for part in rel.parts):
+            raise ValueError("目录包含不安全的来源路径")
+        dest = source / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with src.open("rb") as reader, dest.open("xb") as writer:
+            while block := reader.read(1024 * 1024):
+                check()
+                writer.write(block)
+
+
+async def _directory_worker(container, path, stage, ident, dataset_id, source_format, cancel):
+    from patent_agent.application.dataset_publication import publish_dataset
+    repo = _repo(container)
+    source = stage / "source"
+
+    def check():
+        if cancel.is_set():
+            raise InterruptedError("已取消目录导入")
+
+    async def progress(step, percentage):
+        job = await repo.get_import(ident)
+        await repo.update_import(ident, status="parsing",
+                                 metrics_json={**job["metrics"], "stage": step, "progress": percentage})
+
+    try:
+        async with container.directory_slot:
+            check()
+            await progress("copying", 5)
+            await asyncio.to_thread(_stage_directory, path, source, check)
+            await progress("parsing", 20)
+            service = container.dataset_service or DatasetImportService()
+            store = await asyncio.to_thread(service.load_columnar, str(source), source_format, check)
+            if store.is_empty and not store._import_report.get("application_evidence"):
+                raise ValueError("没有可发布的记录，请检查数据格式")
+            await progress("verifying", 85)
+            await asyncio.to_thread(store.snapshot)
+            check()
+            container.directory_jobs.pop(ident, None)
+            await publish_dataset(container, store, source, dataset_id, path.name, ident)
+    except Exception as exc:
+        if (await repo.get_import(ident))["status"] != "completed":
+            await repo.update_import(ident, status="failed", error=str(exc)[:500],
+                                     error_category="cancelled" if cancel.is_set() else "import_failed",
+                                     metrics_json={"dataset_id": dataset_id, "stage": "failed", "progress": 100})
+    finally:
+        container.directory_jobs.pop(ident, None)
+        await asyncio.to_thread(shutil.rmtree, stage, True)

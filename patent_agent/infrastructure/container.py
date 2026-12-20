@@ -48,6 +48,8 @@ class AppContainer:
     profiles_needing_reconnect: set[str] = field(default_factory=set)
     profile_probe_states: dict[str, dict] = field(default_factory=dict)
     active_generation_turns: set[str] = field(default_factory=set)
+    directory_jobs: dict = field(default_factory=dict)
+    directory_slot: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
     tool_semaphore: asyncio.Semaphore = field(init=False)
 
     def __post_init__(self) -> None:
