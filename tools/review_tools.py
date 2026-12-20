@@ -5,9 +5,10 @@ import re
 
 import pandas as pd
 
-from engine.trend import select_trend_population
+from engine.trend import TrendPopulation, UNIT_COLUMNS
 from models.analysis_results import GenericAnalysisResult
 from tools.base import Tool, tool_registry
+from tools.runtime import checkpoint
 
 
 MAX_TERMS = 12
@@ -28,6 +29,68 @@ def direction(values):
     return "increase" if values[-1] > values[0] else "decrease" if values[-1] < values[0] else "flat"
 
 
+def _review_counts(population, year_start, year_end, example_limit):
+    """Count all identities but expand only the displayed examples."""
+    rows, examples, missing_examples = [], [], []
+    example_total = 0
+    for unit in UNIT_COLUMNS:
+        checkpoint()
+        groups = population.group(unit, year_start, year_end)
+        assigned = groups.first.dt.year
+        annual = assigned.value_counts()
+        if unit == "publications":
+            start = year_start or (int(annual.index.min()) if len(annual) else None)
+            end = year_end or (int(annual.index.max()) if len(annual) else None)
+            if start and end and end - start > 500:
+                raise ValueError("请选择不超过 501 年的窗口")
+            years = list(range(start, end + 1)) if start and end else []
+            in_window = population.dates.dt.year.isin(years)
+        counts = [int(annual.get(year, 0)) for year in years]
+        change = direction(counts)
+        rows.append(dict(unit=unit, annual_counts=counts, direction=change,
+                         endpoint_delta=counts[-1]-counts[0] if change != "incomparable" else None,
+                         sustained_growth=all(a < b for a,b in zip(counts, counts[1:])) if change != "incomparable" else None,
+                         without_tail_direction=direction(counts[:-1]), missing_ids=int(groups.missing.sum()),
+                         missing_dates=population.missing_dates, coverage_population=len(population.rows)))
+        if unit == "publications":
+            continue
+        sizes = population.numbers.groupby(groups.codes).nunique()
+        multiple = assigned[sizes.reindex(assigned.index).gt(1)]
+        example_total += len(multiple)
+        remaining = example_limit - len(examples)
+        if remaining and len(multiple):
+            # assigned is in identity order, so stable sorting retains the v1 tie-break.
+            selected = multiple.sort_values(kind="stable").head(remaining)
+            numbers = groups.member_lists(population.numbers, selected.index.to_numpy())
+            for (code, year), members in zip(selected.items(), numbers, strict=True):
+                examples.append({"unit": unit, "year": int(year), "unit_id": groups.labels[code],
+                                 "publication_numbers": members, "publication_count": len(members),
+                                 "member_list_truncated": len(members) > 25})
+        missing = population.numbers[groups.missing & in_window]
+        example_total += len(missing)
+        remaining = example_limit - len(missing_examples)
+        if remaining and len(missing):
+            for number in missing.sort_values(kind="stable").head(remaining):
+                missing_examples.append({"unit": unit, "reason": "missing_identity",
+                                         "publication_numbers": [number], "publication_count": 1})
+    examples.extend(missing_examples[:example_limit - len(examples)])
+    if examples:
+        wanted = {number for example in examples for number in example["publication_numbers"]}
+        keep = population.numbers.isin(wanted)
+        publication_year = dict(zip(population.numbers[keep], population.dates[keep].dt.year))
+        for example in examples:
+            numbers = example["publication_numbers"]
+            if example.get("reason") == "missing_identity":
+                example["year"] = int(publication_year[numbers[0]])
+            else:
+                example["cross_year"] = any(
+                    pd.notna(publication_year[number]) and publication_year[number] != example["year"]
+                    for number in numbers
+                )
+                example["publication_numbers"] = numbers[:25]
+    return rows, years, examples, example_total
+
+
 class TrendReview(Tool):
     name = "audit_trend_robustness"
     description = "比较指定日期轴上的年度公开文献数、申请数、真实同族数和去尾年方向。"
@@ -45,57 +108,10 @@ class TrendReview(Tool):
         _terms(ipc_filter or [])
         if applicant_filter is not None:
             _terms([applicant_filter])
-        options = dict(date_basis=date_basis, chart_type="yearly", year_start=year_start, year_end=year_end,
-                       applicant_filter=applicant_filter, ipc_filter=ipc_filter)
-        counted = {}
-        for unit in ("publications", "applications", "families"):
-            _, members, meta = select_trend_population(storage, count_unit=unit, **options)
-            counted[unit] = members, meta
-        observed = sorted(int(year) for year in counted["publications"][0])
-        start = year_start or (observed[0] if observed else None)
-        end = year_end or (observed[-1] if observed else None)
-        if start and end and end - start > 500:
-            raise ValueError("请选择不超过 501 年的窗口")
-        years = list(range(start, end + 1)) if start and end else []
-        population = storage.query(ipc_filter=ipc_filter, applicant_filter=applicant_filter)
-        column = counted["publications"][1]["date_semantics"]
-        dates = pd.to_datetime(population.get(column, pd.Series(index=population.index, dtype=str)), errors="coerce")
-        publication_year = dict(zip(population["patent_number"].astype(str), dates.dt.year))
-        rows, examples = [], []
-        example_total = 0
-        for unit, (members, meta) in counted.items():
-            counts = [len(members.get(str(year), [])) for year in years]
-            change = direction(counts)
-            rows.append(dict(unit=unit, annual_counts=counts, direction=change,
-                             endpoint_delta=counts[-1]-counts[0] if change != "incomparable" else None,
-                             sustained_growth=all(a < b for a,b in zip(counts, counts[1:])) if change != "incomparable" else None,
-                             without_tail_direction=direction(counts[:-1]), missing_ids=meta["missing_identity_records"],
-                             missing_dates=meta["missing_date_records"], coverage_population=len(population)))
-            if unit == "publications":
-                continue
-            for year, groups in sorted(members.items()):
-                for group in groups:
-                    numbers = group["publication_numbers"]
-                    if len(numbers) < 2:
-                        continue
-                    example_total += 1
-                    if len(examples) < example_limit:
-                        examples.append({"unit":unit, "year":int(year), "unit_id":group["unit_id"],
-                                         "publication_numbers":numbers[:25], "publication_count":len(numbers),
-                                         "member_list_truncated":len(numbers)>25,
-                                         "cross_year":any(pd.notna(publication_year.get(n)) and publication_year[n]!=int(year) for n in numbers)})
-        for unit, field in (("applications","application_number"), ("families","family_id")):
-            identities = population.get(field, pd.Series("", index=population.index)).fillna("").astype(str).str.strip()
-            if field == "application_number":
-                from engine.adapters.common import normalized_application_number
-                identities = identities.map(normalized_application_number)
-            missing = population.loc[identities.eq("") & dates.dt.year.isin(years), "patent_number"]
-            example_total += len(missing)
-            for number in sorted(missing.astype(str))[:max(0,example_limit-len(examples))]:
-                examples.append({"unit":unit, "reason":"missing_identity", "year":int(publication_year[number]),
-                                 "publication_numbers":[number], "publication_count":1})
+        population = TrendPopulation(storage, date_basis, UNIT_COLUMNS, ipc_filter, applicant_filter)
+        rows, years, examples, example_total = _review_counts(population, year_start, year_end, example_limit)
         try:
-            cutoff = date.fromisoformat(str(storage.audit().get("data_as_of", ""))[:10])
+            cutoff = date.fromisoformat(str(storage.data_as_of())[:10])
         except ValueError:
             cutoff = None
         tail = "unknown" if not cutoff or not years else "partial" if cutoff < date(years[-1],12,31) else "through_year_end"

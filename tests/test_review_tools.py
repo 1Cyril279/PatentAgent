@@ -37,11 +37,35 @@ async def test_trend_directions_evidence_missingness_and_cutoff():
     one=await tool.run(store,date_basis="filing",scope={"year_start":2018,"year_end":2018})
     assert one.years==[2018] and one.data[0]["annual_counts"]==[2] and one.data[1]["annual_counts"]==[1]
     assert all(row["direction"]=="incomparable" for row in one.data)
-    store._import_report["data_as_of"]="2022-02-01"
-    from unittest.mock import patch
-    with patch.object(store,"audit",return_value={**store.audit(),"data_as_of":"2022-02-01"}):
-        partial=await tool.run(store,example_limit=1)
+    store.get_all()["data_as_of"]="2022-02-01"
+    partial=await tool.run(store,example_limit=1)
     assert partial.tail_coverage=="partial" and partial.examples_truncated
+
+
+@pytest.mark.asyncio
+async def test_trend_review_shares_narrow_projection_and_counts_beyond_example_limit(monkeypatch):
+    from unittest.mock import Mock
+
+    store = PatentDataStore(pd.DataFrame({
+        "patent_number": [f"P{i:02d}" for i in range(32)],
+        "application_number": ["US1"] * 30 + ["US2", "US2"],
+        "family_id": ["A"] * 32,
+        "publication_date": ["2020-01-01"] * 29 + ["2021-01-01", "", "2022-01-01"],
+        "description": ["ignored"] * 32,
+    }))
+    query = Mock(wraps=store.query)
+    monkeypatch.setattr(store, "query", query)
+    review = await tool_registry.get_tool("audit_trend_robustness").execute(store, example_limit=1)
+    assert query.call_count == 1
+    assert set(query.call_args.kwargs["columns"]) == {
+        "patent_number", "publication_date", "application_number", "family_id",
+    }
+    assert review.example_total == 3 and review.examples_truncated
+    assert review.data[1]["annual_counts"] == [1, 0, 1]
+    assert review.data[2]["annual_counts"] == [1, 0, 0]
+    example, = review.examples
+    assert example["cross_year"] and example["member_list_truncated"]
+    assert example["publication_count"] == 30 and len(example["publication_numbers"]) == 25
 
 
 @pytest.mark.asyncio

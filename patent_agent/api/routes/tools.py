@@ -227,14 +227,18 @@ async def run_tool(
 
 
 @router.get("/executions/{execution_id}/records")
-async def execution_records(execution_id: str, bin: str, offset: int = 0, limit: int = 25, container: AppContainer = Depends(get_container)):
+async def execution_records(execution_id: str, bin: str, offset: int = 0, limit: int = 25,
+                            container: AppContainer = Depends(get_container), session_id: str | None = None):
     """Only registered execution selectors can resolve publication evidence."""
     from engine.trend import select_trend_population
     from patent_agent.domain import AnalysisScope
+    from tools.runtime import checkpoint, phase, run_cpu
     if offset < 0 or limit < 1 or limit > 100:raise HTTPException(422,"invalid_pagination")
     if container.conversation_store is None or container.dataset_runtime is None:raise HTTPException(503,"evidence_store_unavailable")
     execution = await container.conversation_store.get_execution_evidence(execution_id)
     if not execution:raise HTTPException(404,"execution_not_found")
+    if session_id is not None and execution["session_id"] != session_id:
+        raise HTTPException(409, "evidence_session_conflict")
     result = execution.get("result") or {}
     metadata = result.get("result_metadata") or {}
     if execution.get("stale") or execution.get("status") != "completed":raise HTTPException(409,"stale_execution_evidence")
@@ -245,22 +249,48 @@ async def execution_records(execution_id: str, bin: str, offset: int = 0, limit:
     provenance = execution.get("provenance") or result.get("provenance") or {}
     try:store = await container.dataset_runtime.get(provenance["dataset_version_id"])
     except (KeyError,ValueError) as exc:raise HTTPException(409,"requires_reimport: execution_dataset_unavailable") from exc
-    if provenance.get("dataset_content_hash") != store.dataset_fingerprint():raise HTTPException(409,"evidence_content_hash_conflict")
-    params = dict(execution.get("parameters") or {})
-    scope = AnalysisScope.model_validate(params.pop("scope", {}))
-    if scope.year_start is not None:params.setdefault("year_start",scope.year_start)
-    if scope.year_end is not None:params.setdefault("year_end",scope.year_end)
-    filtered = store.filtered_by_scope(scope.model_copy(update={"year_start":None,"year_end":None}))
-    _, membership, descriptors = select_trend_population(filtered, **params)
-    if descriptors.get("evidence_bins", {}).get(bin) != selector:raise HTTPException(409,"evidence_membership_conflict")
-    groups = membership[bin]
-    rows = store.get_all().set_index("patent_number",drop=False)
-    page = []
-    for group in groups[offset:offset+limit]:
-        members = []
-        for number in group["publication_numbers"]:
-            row = rows.loc[number]
-            if getattr(row,"ndim",1)>1:row=row.iloc[0]
-            members.append({"patent_number":number,"title":str(row.get("title","")),"publication_date":str(row.get("publication_date","")),"kind_code":str(row.get("kind_code","")),"language":str(row.get("language","und")),"source_file":str(row.get("source_file","")),"provenance":str(row.get("record_provenance_json","")),"dataset_version_id":provenance["dataset_version_id"]})
-        page.append({**group,"members":members})
-    return {"execution_id":execution_id,"bin":bin,"date_basis":metadata.get("date_basis"),"count_unit":metadata.get("count_unit"),"total_units":len(groups),"offset":offset,"limit":limit,"groups":page,"dataset_version_id":provenance["dataset_version_id"]}
+
+    def resolve_page():
+        if provenance.get("dataset_content_hash") != store.dataset_fingerprint():
+            raise HTTPException(409, "evidence_content_hash_conflict")
+        params = dict(execution.get("parameters") or {})
+        scope = AnalysisScope.model_validate(params.pop("scope", {}))
+        params.setdefault("year_start", scope.year_start)
+        params.setdefault("year_end", scope.year_end)
+        filters = scope.model_copy(update={"year_start": None, "year_end": None})
+        filtered = store.filtered_by_scope(filters) if filters.canonical() else store
+        _, membership, descriptors = select_trend_population(
+            filtered, **params, page=(bin, offset, limit), phase=phase, checkpoint=checkpoint,
+        )
+        if descriptors["evidence_bins"].get(bin) != selector:
+            raise HTTPException(409, "evidence_membership_conflict")
+        groups = membership.get(bin, [])
+        if not groups:
+            return []
+        # Only read original records once the *entire* requested bin has been verified.
+        wanted = {number for group in groups for number in group["publication_numbers"]}
+        rows = store.lookup_numbers(wanted).drop_duplicates("patent_number").set_index("patent_number")
+        if not wanted.issubset(rows.index):
+            raise HTTPException(409, "evidence_membership_conflict")
+        for group in groups:
+            members = []
+            for number in group["publication_numbers"]:
+                row = rows.loc[number]
+                members.append({
+                    "patent_number": number, "title": str(row.get("title", "")),
+                    "publication_date": str(row.get("publication_date", "")),
+                    "kind_code": str(row.get("kind_code", "")), "language": str(row.get("language", "und")),
+                    "source_file": str(row.get("source_file", "")),
+                    "provenance": str(row.get("record_provenance_json", "")),
+                    "dataset_version_id": provenance["dataset_version_id"],
+                })
+            group["members"] = members
+        return groups
+
+    page = await run_cpu(resolve_page)
+    return {
+        "execution_id": execution_id, "bin": bin, "date_basis": metadata.get("date_basis"),
+        "count_unit": metadata.get("count_unit"), "total_units": selector["unit_count"],
+        "offset": offset, "limit": limit, "groups": page,
+        "dataset_version_id": provenance["dataset_version_id"],
+    }

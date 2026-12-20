@@ -114,6 +114,65 @@ def test_exact_selector_and_review_bytes(date_basis, count_unit, chart_type):
         signed, sort_keys=True, ensure_ascii=False, separators=(",", ":")
     ).encode()).hexdigest()
     assert digest({**source, "result_metadata": result.result_metadata}) == expected_digest
+    _, omitted, summary = select_trend_population(store, **options, include_members=False)
+    assert omitted == {} and summary == meta
+    for key in members:
+        _, page, verified = select_trend_population(store, **options, page=(key, 0, 1))
+        assert page == {key: members[key][:1]}
+        assert verified["evidence_bins"] == {key: meta["evidence_bins"][key]}
+
+
+@pytest.mark.asyncio
+async def test_paging_checks_hidden_groups_and_only_fetches_displayed_originals(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    store = _mixed_store()
+    snapshot = store.snapshot()
+    repo = ConversationStore(tmp_path / "evidence.sqlite")
+    await repo.initialize()
+    await repo.upsert_dataset_snapshot(snapshot.model_dump())
+    await repo.ensure_session("s", snapshot.content_hash, dataset_version_id=snapshot.version_id)
+    app = server.create_app()
+    container = app.state.container
+    container.conversation_store = repo
+    container.dataset_runtime = DatasetRuntimeManager(repo, DatasetImportService())
+    container.dataset_runtime.register(store)
+    options = {"chart_type": "monthly", "scope": {"year_start": 2021}}
+    result = await tool_registry.get_tool("analyze_patent_trend").run(store, **options)
+    turn = await repo.start_turn("s", "trend", dataset_version_id=snapshot.version_id)
+    await repo.record_execution("s", turn, "exec", "analyze_patent_trend", options, "completed",
+                                result.model_dump(), provenance=result.provenance.model_dump())
+    lookup = Mock(wraps=store.lookup_numbers)
+    monkeypatch.setattr(store, "lookup_numbers", lookup)
+    url = "/api/executions/exec/records?bin=2021-02&limit=1"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        observed = []
+        for offset in range(4):
+            response = await client.get(f"{url}&offset={offset}&session_id=s")
+            assert response.status_code == 200
+            page = response.json()
+            assert page["total_units"] == 3
+            observed += [group["unit_id"] for group in page["groups"]]
+        assert observed == ["CN甲", "EP2", "US2"]
+        assert [call.args[0] for call in lookup.call_args_list] == [{ident} for ident in observed]
+        assert (await client.get(url + "&session_id=other")).status_code == 409
+        # Simulate a stored bin with an altered member outside the displayed page.
+        original = await repo.get_execution_evidence("exec")
+        _, members, _ = select_trend_population(store)
+        hidden = members["2021-02"]
+        hidden[-1]["publication_numbers"].append("NOT_ON_PAGE_ONE")
+        stored_bin = original["result"]["result_metadata"]["evidence_bins"]["2021-02"]
+        stored_bin["membership_sha256"] = hashlib.sha256(
+            json.dumps(hidden, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+        async def changed(execution_id):
+            return original
+
+        monkeypatch.setattr(repo, "get_execution_evidence", changed)
+        response = await client.get(url)
+        assert response.status_code == 409 and "membership_conflict" in response.text
+        assert lookup.call_count == 3
 
 def population():
     frame=pd.DataFrame({"patent_number":["US1A1","US1B2","EP2A1","CN3A1"],"title":["battery"]*4,"abstract":["cell"]*4,"publication_date":["2020-01-01","2024-01-01","2021-02-01","2022-01-01"],"filing_date":["2018-03-01","2018-03-01","2019-04-01","2017-01-01"],"priority_date":["2017-01-01","2017-01-01","2017-02-01", ""],"grant_date":["","2024-01-01","", ""],"application_number":["US11111111","US11111111","EP222A", ""],"family_id":["F1","F1","F1", ""],"applicants":["Acme"]*4})
