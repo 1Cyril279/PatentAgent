@@ -130,7 +130,7 @@ def compute_cluster_centroid_keywords(
             result[cid] = []
             continue
         cluster_vectors = vectors[mask]
-        centroid = cluster_vectors.mean(axis=0)
+        centroid = np.asarray(cluster_vectors.mean(axis=0)).ravel()
         # 取 centroid 中权重最高的特征索引
         # Numerical libraries can differ at machine precision. Round only for
         # ordering equal-weight terms, then use the vocabulary as a stable tie
@@ -192,12 +192,11 @@ def run_clustering_pipeline(
         lowercase=False, max_features=1000, sublinear_tf=True,
     )
     label_sparse = label_vec.fit_transform(texts)
-    vectors = label_sparse.toarray()
     vocab = label_vec.get_feature_names_out().tolist()
 
     # PCA 降维
     from sklearn.decomposition import TruncatedSVD
-    n_pca = min(2, vectors.shape[1], vectors.shape[0])
+    n_pca = min(2, label_sparse.shape[1], label_sparse.shape[0])
     centroids_2d = []
     if n_pca >= 2:
         algorithm = "arpack" if n_pca < min(sparse_vectors.shape) else "randomized"
@@ -206,14 +205,14 @@ def run_clustering_pipeline(
         )
         reduced = pca.fit_transform(sparse_vectors)
     else:
-        reduced = vectors[:, :2] if vectors.shape[1] >= 2 else vectors
+        reduced = label_sparse[:, :2].toarray()
 
     # K-means
     from sklearn.cluster import KMeans
     if n_clusters is None:
         k, selection_diagnostics = _select_cluster_count(sparse_vectors)
     else:
-        k = min(n_clusters, vectors.shape[0])
+        k = min(n_clusters, label_sparse.shape[0])
         selection_diagnostics = {"selection": "user_specified"}
     if k >= 2:
         model = KMeans(
@@ -225,12 +224,12 @@ def run_clustering_pipeline(
             if mask.any():
                 centroids_2d.append(reduced[mask].mean(axis=0).tolist())
     else:
-        labels = np.zeros(vectors.shape[0], dtype=int)
+        labels = np.zeros(label_sparse.shape[0], dtype=int)
         if reduced.shape[1] >= 2:
             centroids_2d = [reduced.mean(axis=0).tolist()]
 
     # 关键词
-    keywords = compute_cluster_centroid_keywords(vectors, labels, vocab)
+    keywords = compute_cluster_centroid_keywords(label_sparse, labels, vocab)
 
     # 每簇专利数
     counts = {}
@@ -240,12 +239,15 @@ def run_clustering_pipeline(
 
     # 每簇标题 (Tseng 2007 §4.4 CC0.5 方法)
     titles = {}
+    # Positive TF-IDF entries represent presence. Keep only one vocabulary-sized
+    # count vector per cluster instead of a dense document-by-term matrix.
+    all_terms = label_sparse.getnnz(axis=0)
     for cid in range(k):
         mask = labels == cid
         if mask.any():
-            cluster_vecs = vectors[mask]
-            titles[int(cid)] = generate_cluster_title(
-                cluster_vecs, vocab, int(cid), all_vectors=vectors,
+            titles[int(cid)] = _title_from_counts(
+                label_sparse[mask].getnnz(axis=0), int(mask.sum()),
+                all_terms, len(labels), vocab, int(cid),
             )
 
     resample_ari = None
@@ -397,13 +399,20 @@ def generate_cluster_title(cluster_vectors: 'np.ndarray',
     if cluster_docs == 0:
         return f"Cluster_{cluster_id}"
 
+    return _title_from_counts(
+        cluster_presence.sum(axis=0), cluster_docs,
+        all_presence.sum(axis=0), all_docs, vocabulary, cluster_id, top_k,
+    )
+
+
+def _title_from_counts(cluster_counts, cluster_docs, totals, all_docs, vocabulary, cluster_id, top_k=2):
     # 计算每个词的 CC0.5 得分
     scores = []
-    for i in range(min(len(vocabulary), cluster_presence.shape[1])):
-        tp = int(cluster_presence[:, i].sum())
+    for i in range(min(len(vocabulary), len(cluster_counts))):
+        tp = int(cluster_counts[i])
         if tp <= cluster_docs * 0.5:
             continue
-        total_with_term = int(all_presence[:, i].sum())
+        total_with_term = int(totals[i])
         fp = max(0, total_with_term - tp)
         fn = cluster_docs - tp
         tn = max(0, all_docs - cluster_docs - fp)

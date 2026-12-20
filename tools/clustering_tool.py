@@ -36,12 +36,11 @@ class ClusteringTool(Tool):
                       vectorization_mode: str = "char_ngram_tfidf") -> ClusteringResult:
         from engine.clustering import run_clustering_pipeline
 
-        # Get only needed columns — avoids 300MB full copy
-        df = storage.get_columns([
-            'title', 'abstract', 'patent_number', 'year', 'ipc', 'applicants',
+        size = storage.record_count
+        df_sample = sampled_columns(storage, 3000, [
+            'title', 'abstract', 'patent_number', 'year', 'applicants',
         ])
-        n_sample = min(len(df), 3000)
-        df_sample = _stratified_sample(df, n_sample) if len(df) > n_sample else df.copy()
+        n_sample = len(df_sample)
         texts = (df_sample['title'].fillna('') + ' ' + df_sample['abstract'].fillna('')).tolist()
 
         result = run_clustering_pipeline(
@@ -52,17 +51,16 @@ class ClusteringTool(Tool):
         result.record_ids = df_sample.get('patent_number', '').fillna('').astype(str).tolist()
         representatives: dict[int, list[dict]] = {}
         profiles: dict[int, dict] = {}
-        for position, cluster_id in enumerate(result.labels):
+        for row, cluster_id in zip(df_sample.itertuples(index=False), result.labels, strict=True):
             cluster_id = int(cluster_id)
             profile = profiles.setdefault(cluster_id, {
                 "record_count": 0, "year_distribution": {},
                 "top_applicants": {},
             })
             profile["record_count"] += 1
-            row = df_sample.iloc[position]
-            year = str(row.get("year", "") or "unknown")
+            year = str(getattr(row, "year", "") or "unknown")
             profile["year_distribution"][year] = profile["year_distribution"].get(year, 0) + 1
-            for applicant in str(row.get("applicants", "") or "").split(";"):
+            for applicant in str(getattr(row, "applicants", "") or "").split(";"):
                 applicant = applicant.strip()
                 if applicant:
                     profile["top_applicants"][applicant] = profile["top_applicants"].get(applicant, 0) + 1
@@ -70,8 +68,8 @@ class ClusteringTool(Tool):
             if len(items) >= 3:
                 continue
             items.append({
-                "patent_number": str(row.get("patent_number", "")),
-                "title": str(row.get("title", ""))[:160],
+                "patent_number": str(getattr(row, "patent_number", "")),
+                "title": str(getattr(row, "title", ""))[:160],
             })
         result.representative_patents = representatives
         for cluster_id, profile in profiles.items():
@@ -89,9 +87,9 @@ class ClusteringTool(Tool):
             ]
         result.cluster_profiles = profiles
         result.result_metadata.update({
-            "sample_size": n_sample, "population_size": len(df),
-            "sampled": len(df) > n_sample,
-            "sampling_method": "year_ipc_stratified_seed_42" if len(df) > n_sample else "none",
+            "sample_size": n_sample, "population_size": size,
+            "sampled": size > n_sample,
+            "sampling_method": "year_ipc_stratified_seed_42" if size > n_sample else "none",
         })
         result.algorithm_execution = AlgorithmExecution(
             algorithm_id=(
@@ -104,8 +102,8 @@ class ClusteringTool(Tool):
             mode_used=vectorization_mode,
             parameters={"n_clusters": n_clusters},
         )
-        if len(df) > n_sample:
-            result.warnings.append(f"聚类使用固定随机种子抽样 {n_sample:,}/{len(df):,} 件。")
+        if size > n_sample:
+            result.warnings.append(f"聚类使用固定随机种子抽样 {n_sample:,}/{size:,} 件。")
 
         return result
 
@@ -113,25 +111,33 @@ class ClusteringTool(Tool):
 tool_registry.register(ClusteringTool())
 
 
+def sampled_columns(storage, limit, columns):
+    """Select row positions on narrow columns before loading patent text."""
+    if storage.record_count <= limit:
+        return storage.get_columns(columns)
+    strata = storage.get_columns(["year", "ipc"])
+    indices = _stratified_positions(strata, limit)
+    return storage.take_rows(indices, columns).reset_index(drop=True)
+
+
+def _stratified_positions(df, limit):
+    """Use the seed-42 permutation in scope order, independently of source labels."""
+    import numpy as np
+    import pandas as pd
+
+    years = df['year'].fillna('unknown').astype(str) if 'year' in df else pd.Series('unknown', index=df.index)
+    codes = df['ipc'].fillna('').astype(str) if 'ipc' in df else pd.Series('', index=df.index)
+    ipc = codes.map(lambda value: value.partition(';')[0][:4])
+    strata = (years + '|' + ipc).reset_index(drop=True)
+    first = strata.sample(frac=1, random_state=42).drop_duplicates()
+    if len(first) >= limit:
+        return first.sample(n=limit, random_state=42).index.to_numpy()
+    remaining = strata.drop(index=first.index)
+    extra = remaining.sample(n=limit - len(first), random_state=42)
+    return np.concatenate([first.index.to_numpy(), extra.index.to_numpy()])
+
+
 def _stratified_sample(df, limit: int):
-    """Retain rare year×IPC strata, then fill the remaining sample deterministically."""
     if len(df) <= limit:
         return df.copy()
-    work = df.copy()
-    import pandas as pd
-    years = work.get('year', pd.Series('unknown', index=work.index)).fillna('unknown').astype(str)
-    ipc = work.get('ipc', pd.Series('', index=work.index)).fillna('').astype(str).str.split(';').str[0].str[:4]
-    work['_stratum'] = years + '|' + ipc
-    first = (
-        work.sample(frac=1, random_state=42)
-        .groupby('_stratum', sort=True, group_keys=False)
-        .head(1)
-    )
-    if len(first) >= limit:
-        selected = first.sample(n=limit, random_state=42)
-    else:
-        remainder = work.drop(index=first.index)
-        selected = work.loc[list(first.index) + list(
-            remainder.sample(n=limit - len(first), random_state=42).index
-        )]
-    return selected.drop(columns=['_stratum']).reset_index(drop=True)
+    return df.iloc[_stratified_positions(df, limit)].reset_index(drop=True)

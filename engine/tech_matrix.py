@@ -9,6 +9,8 @@ Tool 层负责 LLM 增强（聚类标签、创新方向建议）
 """
 
 from collections import Counter
+from functools import lru_cache
+from itertools import islice
 import re
 import numpy as np
 
@@ -58,25 +60,15 @@ def _section_terms(text: str) -> set[str]:
     return set(document_terms(text, min_len=3))
 
 
-def _proxy_documents(patents: list) -> list[tuple[set[str], set[str]]]:
-    docs = []
-    for patent in patents:
-        technology, effect = _extract_proxy_sections(
-            getattr(patent, "abstract", "") or "",
-        )
-        tech_terms, effect_terms = _section_terms(technology), _section_terms(effect)
-        if tech_terms and effect_terms:
-            docs.append((tech_terms, effect_terms))
-    return docs
-
-
 def _proxy_document_records(patents: list) -> list[tuple[str, set[str], set[str]]]:
+    @lru_cache(maxsize=512)
+    def parse(abstract):
+        technology, effect = _extract_proxy_sections(abstract)
+        return _section_terms(technology), _section_terms(effect)
+
     records = []
     for patent in patents:
-        technology, effect = _extract_proxy_sections(
-            getattr(patent, "abstract", "") or "",
-        )
-        tech_terms, effect_terms = _section_terms(technology), _section_terms(effect)
+        tech_terms, effect_terms = parse(getattr(patent, "abstract", "") or "")
         if tech_terms and effect_terms:
             records.append((
                 str(getattr(patent, "patent_number", "")), tech_terms, effect_terms,
@@ -200,12 +192,16 @@ def find_gap_recommendations(
     records = _proxy_document_records(patents)
     if not records:
         return []
-    docs = [(tech_terms, effect_terms) for _, tech_terms, effect_terms in records]
+    return _matrix_and_gaps(records, top_n, top_gaps)[-1]
+
+
+def _matrix_and_gaps(records, top_n, top_gaps):
+    """Use the same ranked axes for the display prefix and wider gap scan."""
     tech_counter, effect_counter = Counter(), Counter()
-    for tech_terms, effect_terms in docs:
+    for _, tech_terms, effect_terms in records:
         tech_counter.update(tech_terms)
         effect_counter.update(effect_terms)
-    min_support = max(2, int(len(docs) * 0.002))
+    min_support = max(2, int(len(records) * 0.002))
     functions = [w for w, c in sorted(
         tech_counter.items(), key=lambda item: (-item[1], item[0]),
     )[:top_n]
@@ -217,18 +213,19 @@ def find_gap_recommendations(
 
     # 构建共现矩阵
     matrix = np.zeros((len(functions), len(effects)), dtype=int)
-    for tech_terms, effect_terms in docs:
-        for fi, fw in enumerate(functions):
-            if fw not in tech_terms:
-                continue
-            for ej, ew in enumerate(effects):
-                if ew in effect_terms:
-                    matrix[fi][ej] += 1
+    row_ids = {word: i for i, word in enumerate(functions)}
+    col_ids = {word: i for i, word in enumerate(effects)}
+    for _, tech_terms, effect_terms in records:
+        rows = [row_ids[word] for word in tech_terms if word in row_ids]
+        cols = [col_ids[word] for word in effect_terms if word in col_ids]
+        for i in rows:
+            for j in cols:
+                matrix[i, j] += 1
 
     # Rank statistically under-represented combinations rather than arbitrary
     # lexical ordering among thousands of zero cells.
     gaps = []
-    population = len(docs)
+    population = len(records)
     for fi in range(len(functions)):
         for ej in range(len(effects)):
             observed = int(matrix[fi][ej])
@@ -236,10 +233,6 @@ def find_gap_recommendations(
             effect_support = int(effect_counter[effects[ej]])
             expected = tech_support * effect_support / max(population, 1)
             residual = (observed - expected) / np.sqrt(expected) if expected > 0 else 0.0
-            supporting = [
-                patent_number for patent_number, tech_terms, effect_terms in records
-                if functions[fi] in tech_terms and effects[ej] in effect_terms
-            ][:5]
             gaps.append({
                 "function": functions[fi],
                 "effect": effects[ej],
@@ -249,7 +242,6 @@ def find_gap_recommendations(
                 "expected_count": round(expected, 4),
                 "lift": round(observed / expected, 4) if expected > 0 else None,
                 "pearson_residual": round(float(residual), 4),
-                "representative_patent_numbers": supporting,
                 "adjacent_search_strategy": {
                     "query_terms_all": [functions[fi], effects[ej]],
                     "expand_with_synonyms": True,
@@ -264,7 +256,12 @@ def find_gap_recommendations(
         item["pearson_residual"], -item["expected_count"],
         item["function"], item["effect"],
     ))
-    return gaps[:top_gaps]
+    selected = gaps[:top_gaps]
+    for gap in selected:
+        matching = (number for number, tech, effect in records
+                    if gap["function"] in tech and gap["effect"] in effect)
+        gap["representative_patent_numbers"] = list(islice(matching, 5)) if gap["patent_count"] else []
+    return functions, effects, matrix, min_support, selected
 
 
 def build_tech_effect_matrix_results(patents: list,
@@ -274,50 +271,28 @@ def build_tech_effect_matrix_results(patents: list,
     Returns:
         TechEffectMatrix(functions, effects, matrix)
     """
-    docs = _proxy_documents(patents)
-    if not docs:
+    records = _proxy_document_records(patents)
+    if not records:
         return TechEffectMatrix(
             result_type="tech_effect_matrix",
             functions=[], effects=[], matrix=[],
             warnings=["摘要中没有同时可识别的 NOVELTY/描述段和 USE/ADVANTAGE 段，无法构建代理功效矩阵。"],
         )
 
-    tech_counter, effect_counter = Counter(), Counter()
-    for tech_terms, effect_terms in docs:
-        tech_counter.update(tech_terms)
-        effect_counter.update(effect_terms)
-    min_support = max(2, int(len(docs) * 0.002))
     per_axis = max(2, top_n // 2)
-    functions = [w for w, c in sorted(
-        tech_counter.items(), key=lambda item: (-item[1], item[0]),
-    )[:per_axis * 2]
-                 if c >= min_support][:per_axis]
-    effects = [w for w, c in sorted(
-        effect_counter.items(), key=lambda item: (-item[1], item[0]),
-    )[:per_axis * 2]
-               if c >= min_support][:per_axis]
-    matrix = np.zeros((len(functions), len(effects)), dtype=int)
-    for tech_terms, effect_terms in docs:
-        for i, function in enumerate(functions):
-            if function not in tech_terms:
-                continue
-            for j, effect in enumerate(effects):
-                if effect in effect_terms:
-                    matrix[i, j] += 1
-
-    gap_recommendations = find_gap_recommendations(
-        patents, top_n=max(top_n, 60), top_gaps=10,
+    functions, effects, matrix, min_support, gap_recommendations = _matrix_and_gaps(
+        records, top_n=max(top_n, 60), top_gaps=10,
     )
 
     return TechEffectMatrix(
         result_type="tech_effect_matrix",
-        functions=functions,
-        effects=effects,
-        matrix=matrix.tolist(),
+        functions=functions[:per_axis],
+        effects=effects[:per_axis],
+        matrix=matrix[:per_axis, :per_axis].tolist(),
         gap_recommendations=gap_recommendations,
         methodology="Derwent 摘要代理功效矩阵：NOVELTY/描述段→技术手段，USE/ADVANTAGE→用途与效果。",
         result_metadata={
-            "eligible_documents": len(docs), "population_size": len(patents),
+            "eligible_documents": len(records), "population_size": len(patents),
             "minimum_document_support": min_support,
             "taxonomy_id": "derwent-section-proxy",
             "taxonomy_version": "1.0",

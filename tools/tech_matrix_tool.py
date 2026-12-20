@@ -28,28 +28,21 @@ class TechMatrixTool(Tool):
     async def execute(self, storage: PatentDataStore,
                       top_n: int = 30) -> TechEffectMatrix:
         from engine import tech_matrix
-        from tools.search_tool import _row_to_pseudo_patent
+        from tools.clustering_tool import sampled_columns
 
-        # Sample up to 5000 patents for performance (NLP is O(n²) on keywords)
-        df = storage.get_columns(['title', 'abstract', 'patent_number', 'year',
-                                   'publication_date', 'ipc', 'applicants', 'cited_refs',
-                                   'family_members', 'forward_citations'])
-        n_sample = min(len(df), 5000)
-        if len(df) > n_sample:
-            from tools.clustering_tool import _stratified_sample
-            df_sample = _stratified_sample(df, n_sample)
-        else:
-            df_sample = df
-        patents = [_row_to_pseudo_patent(row) for _, row in df_sample.iterrows()]
+        size = storage.record_count
+        sample = sampled_columns(storage, 5000, ["patent_number", "abstract"])
+        n_sample = len(sample)
+        patents = list(sample.astype(str).itertuples(index=False))
 
         result = tech_matrix.build_tech_effect_matrix_results(patents, top_n=top_n)
         result.result_metadata.update({
-            "sample_size": n_sample, "population_size": len(df),
-            "sampled": len(df) > n_sample,
-            "sampling_method": "year_ipc_stratified_seed_42" if len(df) > n_sample else "none",
+            "sample_size": n_sample, "population_size": size,
+            "sampled": size > n_sample,
+            "sampling_method": "year_ipc_stratified_seed_42" if size > n_sample else "none",
         })
-        if len(df) > n_sample:
-            result.warnings.append(f"功效矩阵抽样 {n_sample:,}/{len(df):,} 件，使用固定随机种子。")
+        if size > n_sample:
+            result.warnings.append(f"功效矩阵抽样 {n_sample:,}/{size:,} 件，使用固定随机种子。")
 
         return result
 

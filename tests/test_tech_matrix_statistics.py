@@ -24,3 +24,19 @@ def test_gap_candidates_use_expected_frequency_not_arbitrary_zero_order():
     assert candidates[0]["expected_count"] > 0
     assert candidates[0]["pearson_residual"] < 0
     assert candidates[0]["lift"] == 0
+
+
+def test_matrix_reuses_templates_and_retains_first_five_in_sample_order(monkeypatch):
+    from unittest.mock import Mock
+    from engine import tech_matrix
+
+    parser = Mock(wraps=tech_matrix._extract_proxy_sections)
+    monkeypatch.setattr(tech_matrix, "_extract_proxy_sections", parser)
+    ids = ["P8", "P5", "P7", "P1", "P4", "P6", "P3"]
+    patents = [_patent(ident, "battery", "energy") for ident in ids]
+    result = tech_matrix.build_tech_effect_matrix_results(patents)
+    assert parser.call_count == 1
+    assert result.matrix == [[len(ids)]]
+    gap, = result.gap_recommendations
+    assert gap["representative_patent_numbers"] == ids[:5]
+    assert gap["patent_count"] == len(ids)
