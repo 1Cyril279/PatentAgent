@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from tools.runtime import ResourceLimitError, phase, run_cpu
 from datetime import date
 import time
 from typing import Any
@@ -93,14 +93,10 @@ _TOOL_RESULT_FIELDS: dict[str, list[str]] = {
 }
 
 _ANALYSIS_SCOPE_SCHEMA = AnalysisScope.model_json_schema()
-_CPU_EXECUTOR = ThreadPoolExecutor(
-    max_workers=4, thread_name_prefix="patentagent-cpu",
-)
-
-
 def _run_execute_callable(execute, storage, params):
     """Run synchronous-style async tool code in a worker-thread event loop."""
-    return asyncio.run(execute(storage, **params))
+    with phase("execute"):
+        return asyncio.run(execute(storage, **params))
 
 
 class Tool(ABC):
@@ -203,8 +199,8 @@ class Tool(ABC):
 
     def _dataset_gate_failures(self, storage: PatentDataStore) -> list[str]:
         failures: list[str] = []
-        df = storage.get_all()
         if self.name == "analyze_clustering":
+            df = storage.get_columns(["title", "abstract"])
             title = df.get('title')
             abstract = df.get('abstract')
             if title is None or abstract is None:
@@ -218,7 +214,7 @@ class Tool(ABC):
             if collab["multi_applicant_patents"] < 30 or collab["multi_applicant_rate"] < 0.01:
                 failures.append("合作网络至少需要 30 件多申请人专利且占比不低于 1%")
         elif self.name == "analyze_burst_terms":
-            years = df.get('year')
+            years = storage.get_columns(['year']).get('year')
             if years is None:
                 return ["近期增长词至少需要 5 个各含 50 件记录的完整年度"]
             counts = years.dropna().astype(int).value_counts()
@@ -265,6 +261,33 @@ class Tool(ABC):
     async def run(self, storage: PatentDataStore, **params):
         """统一执行入口：参数校验、能力门禁、结果质量和追踪元数据。"""
         clean = self.validate_params(params)
+        with phase("prepare"):
+            prepared = await run_cpu(self._prepare, storage, clean)
+        scope, execution_storage, capability, estimated_input_mb = prepared
+        started = time.perf_counter()
+        execute_params = {key: value for key, value in clean.items() if key != "scope"}
+        try:
+            async with asyncio.timeout(self.max_execution_seconds):
+                if self.cpu_bound:
+                    result = await run_cpu(
+                        _run_execute_callable,
+                        self.execute, execution_storage, execute_params,
+                    )
+                else:
+                    from patent_agent.application.monitoring import run_parameters
+                    token = run_parameters.set(clean)
+                    try:
+                        result = await run_cpu(_run_execute_callable, self.execute, execution_storage, execute_params)
+                    finally:
+                        run_parameters.reset(token)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"工具 {self.name} 超过最大执行时间 {self.max_execution_seconds:g} 秒"
+            ) from exc
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+        return await run_cpu(self._finish, storage, clean, prepared, execute_params, result, elapsed_ms)
+
+    def _prepare(self, storage, clean):
         scope = AnalysisScope.model_validate(clean.get("scope", {}))
         filter_scope = scope
         if self.name in {"analyze_patent_trend", "audit_trend_robustness"}:
@@ -276,48 +299,32 @@ class Tool(ABC):
             else storage
         )
         if self.name == "monitor_patent_changes" and execution_storage is not storage:
-            execution_storage._version_id_override = storage.snapshot().version_id
-            execution_storage._dataset_id_override = storage.snapshot().dataset_id
+            execution_storage._version_id_override = (identity := storage.snapshot()).version_id
+            execution_storage._dataset_id_override = identity.dataset_id
         capability = self.availability(execution_storage)
         if not capability["available"]:
             raise ValueError(capability["reason"] or "当前数据无法执行该工具")
-        input_records = len(execution_storage.get_all())
+        input_records = execution_storage.record_count
         if input_records > self.max_input_records:
-            raise ValueError(
+            raise ResourceLimitError(
                 f"工具 {self.name} 输入 {input_records:,} 件，超过上限 "
                 f"{self.max_input_records:,} 件；请先使用 scope 缩小范围。"
             )
-        estimated_input_mb = round(
-            float(execution_storage.get_all().memory_usage(deep=True).sum()) /
-            (1024 * 1024), 2,
-        )
+        if execution_storage.disk_backed:
+            estimated_input_mb = execution_storage.estimate_working_mb(self.name, clean)
+        else:
+            estimated_input_mb = round(
+                float(execution_storage.get_all().memory_usage(deep=True).sum()) / 2**20, 2,
+            )
         if estimated_input_mb > self.memory_budget_mb:
-            raise ValueError(
+            raise ResourceLimitError(
                 f"工具 {self.name} 输入数据约 {estimated_input_mb:g} MiB，超过内存预算 "
                 f"{self.memory_budget_mb:g} MiB；请先使用 scope 缩小范围。"
             )
-        started = time.perf_counter()
-        execute_params = {key: value for key, value in clean.items() if key != "scope"}
-        try:
-            async with asyncio.timeout(self.max_execution_seconds):
-                if self.cpu_bound:
-                    loop = asyncio.get_running_loop()
-                    result = await loop.run_in_executor(
-                        _CPU_EXECUTOR, _run_execute_callable,
-                        self.execute, execution_storage, execute_params,
-                    )
-                else:
-                    from patent_agent.application.monitoring import run_parameters
-                    token = run_parameters.set(clean)
-                    try:
-                        result = await self.execute(execution_storage, **execute_params)
-                    finally:
-                        run_parameters.reset(token)
-        except TimeoutError as exc:
-            raise TimeoutError(
-                f"工具 {self.name} 超过最大执行时间 {self.max_execution_seconds:g} 秒"
-            ) from exc
-        elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+        return scope, execution_storage, capability, estimated_input_mb
+
+    def _finish(self, storage, clean, prepared, execute_params, result, elapsed_ms):
+        scope, execution_storage, capability, estimated_input_mb = prepared
         if isinstance(result, AnalysisResult):
             default_algorithm = AlgorithmExecution(
                 algorithm_id=str(self.evidence_record.get("algorithm_id", "")),
@@ -340,9 +347,11 @@ class Tool(ABC):
                     f"{algorithm.algorithm_id}/{algorithm.algorithm_version}"
                 )
             result.algorithm_execution = algorithm
-            audit = execution_storage.audit()
-            snapshot = storage.snapshot()
-            family_deduplicated_count = len(execution_storage.get_all())
+            with phase("audit"):
+                audit = execution_storage.audit()
+            with phase("snapshot"):
+                snapshot = storage.snapshot(audit=audit if execution_storage is storage else None)
+            family_deduplicated_count = execution_storage.record_count
             scope_record_count = (
                 execution_storage._scope_record_count_before_family_dedup
                 if execution_storage._scope_record_count_before_family_dedup is not None
@@ -403,10 +412,10 @@ class Tool(ABC):
             }
             analyzed_count = int(result.result_metadata.get(
                 "sample_size", result.result_metadata.get(
-                    "analyzed_record_count", scope_record_count,
+                    "analyzed_record_count", family_deduplicated_count,
                 ),
             ))
-            sampled = analyzed_count < family_deduplicated_count
+            sampled = bool(result.result_metadata.get("sampled", False))
             result.provenance = ToolProvenance(
                 dataset_id=snapshot.dataset_id,
                 dataset_version_id=snapshot.version_id,

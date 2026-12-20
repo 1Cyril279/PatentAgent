@@ -102,7 +102,15 @@ jobs:
       - if: needs.scope.outputs.performance == 'true'
         run: uv run python -m scripts.benchmark_retrieval --records 100000
       - if: needs.scope.outputs.performance == 'true'
-        run: uv run python -m scripts.benchmark_tool_runtime --records 100000
+        env:
+          PATENTAGENT_BENCHMARK_LOG: performance.jsonl
+        run: uv run python -m scripts.benchmark_tool_runtime --records 100000 --output performance.json
+      - if: always() && needs.scope.outputs.performance == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-100k
+          path: performance.json*
+          if-no-files-found: warn
 
       - if: needs.scope.outputs.performance != 'true'
         run: echo "Skipping benchmarks for documentation or frontend-only changes."

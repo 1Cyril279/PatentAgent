@@ -50,6 +50,12 @@ def _is_null(value: Any) -> bool:
 
 def _canonical_fingerprint_value(value: Any, *, unordered: bool = False, json_encoded: bool = False) -> Any:
     """Return a deterministic JSON-compatible value for dataset identity."""
+    if type(value) is str and not json_encoded:
+        if unordered and ";" in value:
+            return sorted({item.strip() for item in value.split(";") if item.strip()})
+        return value
+    if type(value) in (int, bool):
+        return value
     if _is_null(value):
         return None
     if hasattr(value, "item") and not isinstance(value, (str, bytes, dict)):
@@ -225,6 +231,9 @@ class PatentDataStore:
             "warnings": warnings,
         }
 
+    def data_as_of(self) -> str:
+        return self._data_as_of()
+
     def _data_as_of(self) -> str:
         if "data_as_of" not in self._df.columns or self._df.empty:
             return ""
@@ -271,10 +280,13 @@ class PatentDataStore:
                     "edge_resolution_rate": 0.0, "participating_node_rate": 0.0,
                     "office_composition": {}, "european_style_share": 0.0}
         aliases: dict[str, int] = {}
-        for idx, row in self._df.iterrows():
-            values = [row.get('patent_number', '')]
-            for col in ('publication_numbers', 'family_members'):
-                values.extend(self._split_values(row.get(col, '')))
+        citations = self._df.get("backward_citations")
+        if citations is None or not citations.map(self._has_value).any():
+            rows = ()
+        else:
+            rows = self._df.reindex(columns=["patent_number", "publication_numbers", "family_members"]).itertuples(name=None)
+        for idx, pn, publications, members in rows:
+            values = [pn, *self._split_values(publications), *self._split_values(members)]
             for value in values:
                 key = self._citation_key(value)
                 if key:
@@ -392,6 +404,7 @@ class PatentDataStore:
               ipc_filter: Optional[list[str]] = None,
               applicant_filter: Optional[str] = None,
               text_query: Optional[str] = None,
+              columns: list[str] | None = None,
               ) -> pd.DataFrame:
         """统一查询接口，支持多条件过滤。
 
@@ -399,7 +412,7 @@ class PatentDataStore:
         """
         df = self._df
         if 'year' not in df.columns:
-            return df.copy()
+            return self.get_columns(columns) if columns is not None else df.copy()
 
         mask = pd.Series(True, index=df.index)
         if year_start is not None:
@@ -445,6 +458,8 @@ class PatentDataStore:
                 mask &= text_mask
 
         # Only copy the filtered subset
+        if columns is not None:
+            return df.loc[mask, [c for c in columns if c in df]]
         filtered = df.loc[mask]
         return filtered.copy() if not mask.all() else filtered
 
@@ -573,6 +588,9 @@ class PatentDataStore:
                 kind="stable",
             )
             selected = selected.loc[order.loc[~order["key"].duplicated()].index]
+        return self._scope_view(selected, scope_count)
+
+    def _scope_view(self, selected, scope_count):
         scoped = PatentDataStore(selected)
         scoped._adapter_name = self._adapter_name
         scoped._source_dir = self._source_dir
@@ -593,6 +611,28 @@ class PatentDataStore:
         # 工具经常会添加临时列；返回浅层隔离副本，避免污染共享数据集。
         return self._df.loc[:, available].copy()
 
+    disk_backed = False
+
+    @property
+    def record_count(self):
+        return len(self._df)
+
+    def iter_batches(self, columns=None, batch_size=8192):
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        for start in range(0, self.record_count, batch_size):
+            batch = self._df.iloc[start:start + batch_size]
+            if columns is not None:
+                batch = batch.loc[:, [c for c in columns if c in batch]]
+            yield batch.copy()
+
+    def take_rows(self, positions, columns=None):
+        rows = self._df.iloc[positions]
+        return rows.copy() if columns is None else rows[[c for c in columns if c in rows]].copy()
+
+    def lookup_numbers(self, numbers, columns=None):
+        return self.take_rows(self._df["patent_number"].isin(numbers).to_numpy(), columns)
+
     def get_all(self) -> pd.DataFrame:
         return self._df  # View, not copy. Callers that need a copy should do it themselves.
 
@@ -605,17 +645,26 @@ class PatentDataStore:
             if not str(column).startswith("_")
             and str(column) not in _VOLATILE_FINGERPRINT_FIELDS
         )
+        return self._digest_rows(columns, self.row_hashes(self._df, columns), len(self._df))
+
+    def _digest_rows(self, columns, record_hashes, count):
         digest = hashlib.sha256()
         digest.update(json.dumps(_canonical_fingerprint_value(self._import_report.get("application_evidence", [])), sort_keys=True, ensure_ascii=False).encode())
         digest.update(_FINGERPRINT_SCHEME.encode("ascii"))
         digest.update(b"\0")
         digest.update((self.adapter_name or "unknown").encode("utf-8"))
         digest.update(b"\0")
-        digest.update(str(len(self._df)).encode("ascii"))
+        digest.update(str(count).encode("ascii"))
         digest.update(b"\0")
         digest.update(json.dumps(columns, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        record_hashes: list[bytes] = []
-        frame = self._df.loc[:, columns]
+        for record_hash in sorted(record_hashes):
+            digest.update(record_hash)
+            digest.update(b"\0")
+        return digest.hexdigest()
+
+    @staticmethod
+    def row_hashes(frame, columns):
+        frame = frame.loc[:, columns]
         for values in frame.itertuples(index=False, name=None):
             record = {
                 column: _canonical_fingerprint_value(
@@ -628,13 +677,9 @@ class PatentDataStore:
                 record, ensure_ascii=False, sort_keys=True,
                 separators=(",", ":"), allow_nan=False,
             ).encode("utf-8")
-            record_hashes.append(hashlib.sha256(canonical).digest())
-        for record_hash in sorted(record_hashes):
-            digest.update(record_hash)
-            digest.update(b"\0")
-        return digest.hexdigest()
+            yield hashlib.sha256(canonical).digest()
 
-    def snapshot(self) -> DatasetSnapshot:
+    def snapshot(self, *, audit=None) -> DatasetSnapshot:
         """Return the versioned logical identity consumed by tool provenance."""
         content_hash = self.dataset_fingerprint()
         dataset_key = hashlib.sha256(
@@ -642,7 +687,8 @@ class PatentDataStore:
                 "utf-8", errors="ignore",
             )
         ).hexdigest()[:24]
-        audit = self.audit()
+        if audit is None:
+            audit = self.audit()
         return DatasetSnapshot(
             dataset_id=self._dataset_id_override or f"dataset_{dataset_key}",
             version_id=self._version_id_override or f"version_{content_hash[:24]}",

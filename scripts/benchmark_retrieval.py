@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import resource
+from scripts.benchmark_metrics import peak_rss_mb
 import time
 
 import pandas as pd
@@ -43,7 +43,7 @@ def main() -> None:
         "dataframe_seconds": round(load_seconds, 3),
         "first_query_seconds": round(query_seconds, 3),
         "reported_query_ms": result.query_embedding_time_ms,
-        "peak_rss_platform_units": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "peak_rss_mb": peak_rss_mb(),
         "limitations": [
             "Synthetic stress data measures engineering capacity, not retrieval quality.",
             "Run semantic Beta separately after installing the semantic extra.",

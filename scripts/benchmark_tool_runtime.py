@@ -13,7 +13,9 @@ import asyncio
 import json
 import os
 import platform
-import resource
+import sys
+from pathlib import Path
+from scripts.benchmark_metrics import peak_rss_mb as _peak_rss_mb
 import subprocess
 import time
 
@@ -23,6 +25,7 @@ os.environ.setdefault("LOKY_MAX_CPU_COUNT", str(min(4, os.cpu_count() or 1)))
 
 from storage.datastore import PatentDataStore
 from tools import tool_registry
+from tools.runtime import observer
 
 
 def _node_version() -> str:
@@ -35,13 +38,7 @@ def _node_version() -> str:
         return "unavailable"
 
 
-def _peak_rss_mb() -> float:
-    value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    # macOS reports bytes; Linux reports KiB.
-    return round(value / (1024 * 1024) if platform.system() == "Darwin" else value / 1024, 2)
-
-
-def _dataset(size: int) -> PatentDataStore:
+def _dataset(size: int, offset=0) -> PatentDataStore:
     topics = (
         "solid electrolyte battery thermal safety",
         "robot optical sensor control system",
@@ -49,7 +46,7 @@ def _dataset(size: int) -> PatentDataStore:
         "solar cell semiconductor efficiency",
     )
     records = []
-    for index in range(size):
+    for index in range(offset, offset + size):
         topic = topics[index % len(topics)]
         year = 2000 + index % 25
         records.append({
@@ -71,10 +68,35 @@ def _dataset(size: int) -> PatentDataStore:
     return store
 
 
+def _event(name, status, **details):
+    line = json.dumps(dict(name=name, status=status, **details))
+    print(line, file=sys.stderr, flush=True)
+    if path := os.environ.get("PATENTAGENT_BENCHMARK_LOG"):
+        with open(path, "a", encoding="utf8") as handle:
+            print(line, file=handle)
+
+
+async def _observe(name, awaitable):
+    started = time.perf_counter()
+    phases = {}
+    token = observer.set(lambda key, value: phases.update({key: phases.get(key, 0) + value}))
+    status = "success"
+    _event(name, "start")
+    try:
+        return await awaitable
+    except BaseException as exc:
+        status = type(exc).__name__
+        raise
+    finally:
+        observer.reset(token)
+        _event(name, status, seconds=time.perf_counter() - started, phases=phases,
+               peak_rss_mb=_peak_rss_mb())
+
+
 async def _timed(name: str, awaitable) -> dict:
     started = time.perf_counter()
     before = _peak_rss_mb()
-    result = await awaitable
+    result = await _observe(name, awaitable)
     return {
         "name": name,
         "elapsed_seconds": round(time.perf_counter() - started, 4),
@@ -84,7 +106,7 @@ async def _timed(name: str, awaitable) -> dict:
     }
 
 
-async def _run(size: int) -> list[dict]:
+async def _run(size: int, extended=False) -> list[dict]:
     store = _dataset(size)
     results = []
     results.append(await _timed(
@@ -103,14 +125,24 @@ async def _run(size: int) -> list[dict]:
         "technology_effect_matrix",
         tool_registry.get_tool("analyze_tech_matrix").run(store, top_n=20),
     ))
-    results.append(await _timed(
-        "four_tool_concurrency",
-        asyncio.gather(*(
-            tool_registry.get_tool("analyze_patent_trend").run(
-                store, chart_type="yearly",
-            ) for _ in range(4)
-        )),
-    ))
+    async def trends(variants):
+        tool = tool_registry.get_tool("analyze_patent_trend")
+        calls = [_observe(f"trend_{idx}", tool.run(store, chart_type="yearly", **params))
+                 for idx, params in enumerate(variants)]
+        output = await asyncio.gather(*calls)
+        for params, result in zip(variants, output, strict=True):
+            expected = [{"year": year, "count": len(range(year - 2000, size, 25))}
+                        for year in range(params.get("year_start", 2000), 2025)]
+            if result.data != expected:
+                raise AssertionError("synthetic annual counts changed")
+            if not params and result.result_metadata["evidence_bins"] != output[0].result_metadata["evidence_bins"]:
+                raise AssertionError("concurrent membership differs")
+        return output
+
+    results.append(await _timed("four_tool_concurrency", trends([{} for _ in range(4)])))
+    if extended:
+        results.append(await _timed("single", trends([{}])))
+        results.append(await _timed("mixed", trends([{"year_start": 2000+i} for i in range(4)])))
     return results
 
 
@@ -118,11 +150,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--records", type=int, default=100_000)
     parser.add_argument("--output", default="")
+    parser.add_argument("--extended", action="store_true")
     args = parser.parse_args()
     if args.records < 100:
         parser.error("--records must be at least 100")
     started = time.perf_counter()
-    results = asyncio.run(_run(args.records))
+    results = asyncio.run(_run(args.records, args.extended))
     report = {
         "schema_version": 1,
         "machine": {
@@ -139,7 +172,6 @@ def main() -> int:
     }
     rendered = json.dumps(report, ensure_ascii=False, indent=2)
     if args.output:
-        from pathlib import Path
         Path(args.output).write_text(rendered + "\n", encoding="utf-8")
     print(rendered)
     return 0
