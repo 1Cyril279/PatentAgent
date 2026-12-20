@@ -631,7 +631,10 @@ class PatentDataStore:
         return rows.copy() if columns is None else rows[[c for c in columns if c in rows]].copy()
 
     def lookup_numbers(self, numbers, columns=None):
-        return self.take_rows(self._df["patent_number"].isin(numbers).to_numpy(), columns)
+        rows = self._df[self._df["patent_number"].isin(numbers)]
+        if columns is not None:
+            rows = rows[[col for col in columns if col in rows]]
+        return rows.copy()
 
     def get_all(self) -> pd.DataFrame:
         return self._df  # View, not copy. Callers that need a copy should do it themselves.

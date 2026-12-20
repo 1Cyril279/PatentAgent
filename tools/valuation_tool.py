@@ -43,7 +43,8 @@ class ValuationTool(Tool):
                                    'backward_citations',
                                    'family_members', 'forward_citations', 'source_file'])
         patents = []
-        for _, row in df.iterrows():
+        for values in df.itertuples(index=False, name=None):
+            row = dict(zip(df.columns, values))
             patent = _row_to_pseudo_patent(row)
             patent.source_format = storage.adapter_name or "unknown"
             patent.source_availability = {

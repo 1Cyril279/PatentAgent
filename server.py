@@ -10,6 +10,7 @@ import os
 import sys
 import asyncio
 import re
+from itertools import islice
 from contextlib import asynccontextmanager, aclosing
 import anyio
 from datetime import datetime
@@ -117,7 +118,7 @@ async def lifespan(fastapi_app: FastAPI):
     input_dir = validate_input_dir(
         os.getenv("MCP_INPUT_DIR", "./my_patents"), runtime.settings.data_root,
     )
-    runtime.store = runtime.dataset_service.load(input_dir, "auto")
+    runtime.store = await asyncio.to_thread(runtime.dataset_service.load, input_dir, "auto")
     session_db = Path(os.getenv(
         "PATENTAGENT_SESSION_DB",
         os.path.join(_project_root, ".patentagent", "sessions.db"),
@@ -127,9 +128,10 @@ async def lifespan(fastapi_app: FastAPI):
     runtime.provider_store = ProviderProfileStore(session_db)
     await runtime.provider_store.initialize()
     runtime.provider_service = ProviderService(runtime)
+    snapshot = await asyncio.to_thread(runtime.store.snapshot)
     await runtime.conversation_store.upsert_dataset_snapshot(
         {
-            **runtime.store.snapshot().model_dump(mode="json"),
+            **snapshot.model_dump(mode="json"),
             "storage_path": runtime.store._source_dir,
             "source_root": runtime.store._source_dir,
         },
@@ -138,7 +140,7 @@ async def lifespan(fastapi_app: FastAPI):
         runtime.conversation_store, runtime.dataset_service,
         runtime.settings.dataset_cache_size,
     )
-    runtime.dataset_runtime.register(runtime.store)
+    runtime.dataset_runtime.register(runtime.store, snapshot.version_id)
     from patent_agent.application.dataset_publication import recover_imports
     await recover_imports(runtime)
     await runtime.conversation_store.mark_inflight_interrupted()
@@ -161,6 +163,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.state.container = _new_container()
+
+
+from tools.runtime import ResourceLimitError
+
+
+@app.exception_handler(ResourceLimitError)
+async def resource_limit_error(_, exc):
+    return JSONResponse(status_code=429 if "队列" in str(exc) else 422,
+                        content={"detail": str(exc), "error_category": "resource_limit"})
 
 
 @app.exception_handler(RequestValidationError)
@@ -407,8 +418,9 @@ async def agent_chat(req: ChatRequest):
     turn_store = await resolve_dataset(_runtime(), req.session_id)
     if not turn_store or turn_store.is_empty:
         raise HTTPException(400, "No patent data. Import or activate a dataset first.")
-    turn_fingerprint = turn_store.dataset_fingerprint()
-    turn_version_id = turn_store.snapshot().version_id
+    turn_snapshot = await asyncio.to_thread(turn_store.snapshot)
+    turn_fingerprint = turn_snapshot.content_hash
+    turn_version_id = turn_snapshot.version_id
     persisted_session = await repo.ensure_session(
         session_id, turn_fingerprint, "API Chat", turn_version_id,
     )
@@ -458,10 +470,6 @@ async def agent_chat(req: ChatRequest):
         messages=recent_messages,
     )
     _runtime().sessions[session_id] = session
-    historical_evidence = normalize_evidence_history(
-        await repo.get_evidence(session_id),
-    )
-
     async def reuse_lookup(tool_name: str, params: dict, algorithm_version: str):
         key = execution_cache_key(
             turn_fingerprint, tool_name, params, algorithm_version,
@@ -483,6 +491,7 @@ async def agent_chat(req: ChatRequest):
 
     async def event_stream() -> AsyncIterator[str]:
         final_text = ""
+        persisted_chars = 0
         final_status = "failed"
         terminal_sent = False
         step_summaries: list[str] = []
@@ -493,6 +502,9 @@ async def agent_chat(req: ChatRequest):
             yield await _persist_sse(repo, turn_id, {
                 "type": "task_status", "status": "queued", "turn_id": turn_id,
             })
+            historical_evidence = normalize_evidence_history(
+                await repo.get_evidence(session_id),
+            )
             agent_events = turn_agent.stream_query(
                 effective_message, session, turn_store, req.response_mode,
                 historical_evidence=historical_evidence,
@@ -533,9 +545,15 @@ async def agent_chat(req: ChatRequest):
                         "answer_format": "markdown",
                         "normalization_mode": normalization_mode,
                     }
-                    for chunk in _chunk_text(final_text, 12):
-                        yield await _persist_sse(repo, turn_id, {"type": "text", "content": chunk})
-                        await asyncio.sleep(0.01)
+                    chunks = iter(_chunk_text(final_text, 96))
+                    # The synthesis is complete. Flush the first chunk immediately
+                    # and batch the rest without adding an artificial delay.
+                    while batch := list(islice(chunks, 8 if persisted_chars else 1)):
+                        payloads = [_event_payload(turn_id, {"type": "text", "content": chunk}) for chunk in batch]
+                        ids = await repo.append_text_batch(turn_id, payloads)
+                        persisted_chars += sum(map(len, batch))
+                        for payload, event_id in zip(payloads, ids, strict=True):
+                            yield _sse(payload, event_id)
                     if event.get("strategy"):
                         yield await _persist_sse(repo, turn_id, {"type": "strategy", "report": event["strategy"]})
                 elif event["type"] == "intent":
@@ -633,6 +651,7 @@ async def agent_chat(req: ChatRequest):
                         yield await _persist_sse(repo, turn_id, {"type": "synthesis", "status": "fallback",
                                     "turn_id": turn_id})
                         yield await _persist_sse(repo, turn_id, {"type": "text", "content": final_text})
+                        persisted_chars = len(final_text)
                         event["final_status"] = "partial"
                         event["answer_present"] = True
                         final_status = "partial"
@@ -676,13 +695,13 @@ async def agent_chat(req: ChatRequest):
             raise
         except Exception as exc:
             logger.exception("Agent stream failed for turn %s", turn_id)
-            fallback = final_text.strip() or _server_fallback_summary(
+            fallback = final_text if final_text.strip() else _server_fallback_summary(
                 step_summaries, str(exc),
             )
             status = "partial" if step_summaries else "failed"
             events = [{"type": "error", "message": str(exc), "recoverable": True, "turn_id": turn_id}]
-            if fallback:
-                events.append({"type": "text", "content": fallback})
+            if fallback[persisted_chars:]:
+                events.append({"type": "text", "content": fallback[persisted_chars:]})
             events.append({
                 "type": "done", "session_id": session_id,
                 "turn_id": turn_id, "final_status": status,
@@ -824,15 +843,21 @@ def _sse(data: dict, event_id: int | None = None) -> str:
     return prefix + f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
 
 
-def _chunk_text(text: str, words_per_chunk: int = 8) -> list[str]:
+def _chunk_text(text: str, words_per_chunk: int = 8):
     """Split text for SSE while preserving Markdown whitespace exactly."""
-    tokens = re.findall(r"\S+\s*", text)
-    if not tokens:
-        return [text]
-    return [
-        "".join(tokens[index:index + words_per_chunk])
-        for index in range(0, len(tokens), words_per_chunk)
-    ]
+    start = count = 0
+    for match in re.finditer(r"\S+\s*", text):
+        count += 1
+        end = match.end()
+        while end - start > 4096:
+            yield text[start:start + 4096]
+            start += 4096
+        if count >= words_per_chunk:
+            yield text[start:end]
+            start, count = end, 0
+    while start < len(text):
+        yield text[start:start + 4096]
+        start += 4096
 
 
 def _server_fallback_summary(summaries: list[str], error: str = "") -> str:
@@ -865,6 +890,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     candidate.state.container = container or _new_container()
+    candidate.add_exception_handler(ResourceLimitError, resource_limit_error)
     candidate.add_exception_handler(RequestValidationError, safe_validation_error)
     candidate.add_middleware(
         CORSMiddleware,

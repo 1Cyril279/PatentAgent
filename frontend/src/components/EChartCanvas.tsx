@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import * as echarts from "echarts/core";
 import type { ECharts, EChartsCoreOption as EChartsOption } from "echarts/core";
 import { BarChart, GraphChart, HeatmapChart, LineChart, PieChart } from "echarts/charts";
@@ -34,15 +34,25 @@ export const EChartCanvas = forwardRef<EChartCanvasHandle, EChartCanvasProps>(
     const { t } = useI18n();
     const elementRef = useRef<HTMLDivElement>(null);
     const chartRef = useRef<ECharts | null>(null);
+    const [visible, setVisible] = useState(() => typeof IntersectionObserver === "undefined");
 
     useEffect(() => {
-      if (!elementRef.current) return;
+      if (!elementRef.current || typeof IntersectionObserver === "undefined") return;
+      // Keep the sized shell and surrounding controls mounted while offscreen.
+      const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting), {
+        rootMargin: "320px 0px",
+      });
+      observer.observe(elementRef.current);
+      return () => observer.disconnect();
+    }, []);
+
+    useEffect(() => {
+      if (!visible || !elementRef.current) return;
       const chart = echarts.init(elementRef.current, undefined, {
         renderer: "canvas",
         devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
       });
       chartRef.current = chart;
-      chart.setOption(option, { notMerge: true });
 
       const observer = new ResizeObserver(() => chart.resize());
       observer.observe(elementRef.current);
@@ -51,11 +61,11 @@ export const EChartCanvas = forwardRef<EChartCanvasHandle, EChartCanvasProps>(
         chart.dispose();
         chartRef.current = null;
       };
-    }, []);
+    }, [visible]);
 
     useEffect(() => {
       chartRef.current?.setOption(option, { notMerge: true });
-    }, [option]);
+    }, [option, visible]);
 
     useImperativeHandle(ref, () => ({
       exportPng(filename: string) {

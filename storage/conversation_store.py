@@ -6,9 +6,12 @@ payloads are the source of truth and can be rendered again by the frontend.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+from collections.abc import Iterator
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -24,20 +27,17 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def _scalar_evidence_values(value: Any, path: str = "") -> list[tuple[str, str]]:
+def _scalar_evidence_values(value: Any, path: str = "") -> Iterator[tuple[str, str]]:
     """Flatten JSON leaves to the same escaped paths accepted by evidence://."""
     if isinstance(value, dict):
-        output = []
         for key, item in value.items():
             segment = str(key).replace("~", "~0").replace("/", "~1")
-            output.extend(_scalar_evidence_values(item, f"{path}/{segment}"))
-        return output
-    if isinstance(value, list):
-        output = []
+            yield from _scalar_evidence_values(item, f"{path}/{segment}")
+    elif isinstance(value, list):
         for index, item in enumerate(value):
-            output.extend(_scalar_evidence_values(item, f"{path}/{index}"))
-        return output
-    return [(path or "/", _json(value))]
+            yield from _scalar_evidence_values(item, f"{path}/{index}")
+    else:
+        yield path or "/", _json(value)
 
 
 def execution_cache_key(
@@ -300,6 +300,7 @@ class ConversationStore:
                 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
                 CREATE INDEX IF NOT EXISTS idx_exec_session ON tool_executions(session_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_exec_turn ON tool_executions(session_id,turn_id,created_at);
                 CREATE INDEX IF NOT EXISTS idx_exec_cache ON tool_executions(cache_key);
                 CREATE INDEX IF NOT EXISTS idx_task_events_turn ON task_events(turn_id,id);
                 CREATE INDEX IF NOT EXISTS idx_external_evidence_type_time ON external_evidence(evidence_type,published_at);
@@ -480,8 +481,10 @@ class ConversationStore:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             rows = await db.execute_fetchall(
-                "SELECT s.*, (SELECT COUNT(*) FROM turns t WHERE t.session_id=s.id) AS turn_count "
-                "FROM sessions s ORDER BY updated_at DESC"
+                "SELECT s.*, v.dataset_id AS bound_dataset_id, "
+                "(SELECT COUNT(*) FROM turns t WHERE t.session_id=s.id) AS turn_count "
+                "FROM sessions s LEFT JOIN dataset_versions v ON v.id=s.dataset_version_id "
+                "ORDER BY s.updated_at DESC"
             )
         return [dict(row) for row in rows]
 
@@ -672,13 +675,12 @@ class ConversationStore:
             await db.execute(
                 "DELETE FROM evidence_values WHERE execution_id=?", (execution_id,),
             )
-            await db.executemany(
-                "INSERT INTO evidence_values(execution_id,json_path,scalar_json) VALUES (?,?,?)",
-                [
-                    (execution_id, path, scalar)
-                    for path, scalar in _scalar_evidence_values(clean_result)
-                ],
-            )
+            scalars = _scalar_evidence_values(clean_result)
+            while batch := list(islice(scalars, 512)):
+                await db.executemany(
+                    "INSERT INTO evidence_values(execution_id,json_path,scalar_json) VALUES (?,?,?)",
+                    ((execution_id, path, scalar) for path, scalar in batch),
+                )
             dataset_version_id = str((provenance or {}).get("dataset_version_id", ""))
             scope = parameters.get("scope") if isinstance(parameters, dict) else None
             if dataset_version_id and isinstance(scope, dict):
@@ -777,6 +779,25 @@ class ConversationStore:
             await db.commit()
             return event_id
 
+    async def append_text_batch(self, turn_id: str, payloads: list[dict]) -> list[int]:
+        """Commit a bounded set of text frames before exposing any event ID."""
+        if not 1 <= len(payloads) <= 8 or any(
+            item.get("type") != "text" or len(item["content"]) > 4096 for item in payloads
+        ):
+            raise ValueError("Invalid text event batch")
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            rows = await db.execute_fetchall(
+                "SELECT cancel_requested FROM turns WHERE id=?", (turn_id,),
+            )
+            if not rows:
+                raise KeyError(turn_id)
+            if rows[0][0]:
+                raise asyncio.CancelledError
+            ids = [await self._insert_task_event(db, turn_id, payload) for payload in payloads]
+            await db.commit()
+            return ids
+
     async def list_task_events(
         self, turn_id: str, after_id: int = 0, limit: int = 500,
     ) -> list[dict[str, Any]]:
@@ -789,12 +810,33 @@ class ConversationStore:
             )
         return [self._decode_row(row) for row in rows]
 
-    async def list_dataset_versions(self) -> list[dict[str, Any]]:
+    async def list_dataset_summaries(self) -> list[dict[str, Any]]:
+        """Use the dataset/created_at index without loading every import report."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            rows = await db.execute_fetchall(
+                "SELECT d.name,d.source_root,d.status,v.id,v.dataset_id,v.created_at,"
+                "v.content_hash,v.schema_version,v.adapter,v.record_count,v.field_coverage_json,"
+                "(SELECT COUNT(*) FROM dataset_versions WHERE dataset_id=d.id) AS version_count "
+                "FROM datasets d JOIN dataset_versions v ON v.id=("
+                "SELECT id FROM dataset_versions WHERE dataset_id=d.id ORDER BY created_at DESC LIMIT 1"
+                ") ORDER BY v.created_at DESC"
+            )
+        output = []
+        for row in rows:
+            version = self._decode_row(row)
+            dataset = {key: version.pop(key) for key in ("name", "source_root", "status", "version_count")}
+            output.append({**dataset, "id": version["dataset_id"], "latest_version": version})
+        return output
+
+    async def list_dataset_versions(self, dataset_id: str | None = None) -> list[dict[str, Any]]:
+        clause = "WHERE v.dataset_id=? " if dataset_id is not None else ""
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             rows = await db.execute_fetchall(
                 "SELECT v.*,d.name,d.source_root,d.status AS dataset_status FROM dataset_versions v "
-                "JOIN datasets d ON d.id=v.dataset_id ORDER BY v.created_at DESC"
+                f"JOIN datasets d ON d.id=v.dataset_id {clause}ORDER BY v.created_at DESC",
+                (dataset_id,) if dataset_id is not None else (),
             )
         return [self._decode_row(row) for row in rows]
 
@@ -913,6 +955,54 @@ class ConversationStore:
             await db.commit()
         return approval_id
 
+    async def list_report_turns(self, session_id: str) -> list[dict]:
+        await self.get_session(session_id)
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            rows = await db.execute_fetchall(
+                "SELECT id,created_at,substr(user_message,1,120) AS question "
+                "FROM turns WHERE session_id=? ORDER BY created_at DESC", (session_id,),
+            )
+        return [dict(row) for row in rows]
+
+    async def report_detail(self, session_id: str, turn_id: str | None) -> dict:
+        """Read only the selected turns and evidence. No message history is needed."""
+        session = await self.get_session(session_id)
+        params = (session_id, turn_id) if turn_id else (session_id,)
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("BEGIN")
+            turns = await db.execute_fetchall(
+                "SELECT id,dataset_version_id,user_message,final_text FROM turns WHERE session_id=?"
+                + (" AND id=?" if turn_id else "") + " ORDER BY created_at", params,
+            )
+            executions = await db.execute_fetchall(
+                "SELECT e.id,e.turn_id,e.tool_name,e.parameters_json,e.status,e.duration_ms,"
+                "e.provenance_json,s.result_json FROM tool_executions e "
+                "LEFT JOIN evidence_snapshots s ON s.execution_id=e.id WHERE e.session_id=?"
+                + (" AND e.turn_id=?" if turn_id else "") + " ORDER BY e.created_at", params,
+            )
+        return {
+            "session": session,
+            "turns": [dict(row) for row in turns],
+            "tool_executions": [self._decode_row(row) for row in executions],
+        }
+
+    async def report_versions(self, version_ids) -> dict[str, dict]:
+        ids = (version for version in version_ids if version)
+        versions = {}
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            while batch := list(islice(ids, 500)):
+                placeholders = ",".join("?" for _ in batch)
+                rows = await db.execute_fetchall(
+                    "SELECT v.id,d.name,v.record_count,v.adapter,v.content_hash,v.import_report_json "
+                    "FROM dataset_versions v JOIN datasets d ON d.id=v.dataset_id "
+                    f"WHERE v.id IN ({placeholders})", batch,
+                )
+                versions.update({row["id"]: self._decode_row(row) for row in rows})
+        return versions
+
     async def save_report(
         self, title: str, content: str, session_id: str | None = None,
         turn_id: str | None = None, report_format: str = "html",
@@ -944,22 +1034,46 @@ class ConversationStore:
             row = await cursor.fetchone()
         return dict(row) if row else None
 
-    async def get_session_detail(self, session_id: str) -> dict[str, Any]:
+    async def get_session_detail(
+        self, session_id: str, *, message_limit: int | None = None, before_id: int | None = None,
+    ) -> dict[str, Any]:
         session = await self.get_session(session_id)
+        page = {}
+        turn_clause = ""
+        turn_args: tuple = (session_id,)
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
-            messages = await db.execute_fetchall(
-                "SELECT * FROM messages WHERE session_id=? ORDER BY id", (session_id,)
-            )
+            if message_limit is None:
+                messages = await db.execute_fetchall(
+                    "SELECT * FROM messages WHERE session_id=? ORDER BY id", (session_id,)
+                )
+            else:
+                if not 1 <= message_limit <= 100:
+                    raise ValueError("message_limit must be between 1 and 100")
+                boundary = "AND id<?" if before_id is not None else ""
+                params = (session_id, before_id) if before_id is not None else (session_id,)
+                messages = await db.execute_fetchall(
+                    f"SELECT * FROM messages WHERE session_id=? {boundary} ORDER BY id DESC LIMIT ?",
+                    (*params, message_limit + 1),
+                )
+                older = len(messages) > message_limit
+                messages = list(reversed(messages[:message_limit]))
+                page["before_id"] = messages[0]["id"] if older else None
+                ids = tuple(dict.fromkeys(row["turn_id"] for row in messages if row["turn_id"]))
+                turn_clause = " IN (" + ",".join("?" for _ in ids) + ")" if ids else " IS NULL"
+                turn_args = (session_id, *ids)
             turns = await db.execute_fetchall(
-                "SELECT * FROM turns WHERE session_id=? ORDER BY created_at", (session_id,)
+                "SELECT * FROM turns WHERE session_id=? "
+                + ("AND id" + turn_clause if turn_clause else "") + " ORDER BY created_at", turn_args,
             )
             executions = await db.execute_fetchall(
                 "SELECT e.*,s.result_json,s.coverage_json,s.stale FROM tool_executions e "
                 "LEFT JOIN evidence_snapshots s ON s.execution_id=e.id "
-                "WHERE e.session_id=? ORDER BY e.created_at", (session_id,)
+                "WHERE e.session_id=? "
+                + ("AND e.turn_id" + turn_clause if turn_clause else "") + " ORDER BY e.created_at", turn_args,
             )
         return {
+            **page,
             "session": session,
             "messages": [self._decode_row(row) for row in messages],
             "turns": [self._decode_row(row) for row in turns],

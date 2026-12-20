@@ -141,7 +141,7 @@ class ParquetStore(PatentDataStore):
         scoped._scope_record_count_before_family_dedup = scope_count
         scoped._cached_summary = None
         scoped._coverage = {}
-        for key in ("_identity", "_audit", "_locations"):
+        for key in ("_identity", "_audit", "_locations", "_claim_quality"):
             scoped.__dict__.pop(key, None)
         return scoped
 

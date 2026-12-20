@@ -2,6 +2,9 @@
 
 import re
 import os
+from collections import Counter
+from functools import lru_cache
+from heapq import nsmallest
 from typing import Optional
 
 import pandas as pd
@@ -184,13 +187,24 @@ def detect_language(text: str) -> str:
 
 def filter_stopwords(words: list[str],
                      stopwords: Optional[set[str]] = None) -> list[str]:
-    sw = STOP_WORDS.copy()
-    if stopwords:
-        sw |= stopwords
+    sw = STOP_WORDS | stopwords if stopwords else STOP_WORDS
     return [w for w in words if w not in sw]
 
 
-def filter_english_nouns(words: list[str]) -> list[str]:
+_UNSET = object()
+
+
+def _local_tagger():
+    """Resolve an installed POS model locally, never via a network download."""
+    try:
+        import nltk
+        nltk.data.find('taggers/averaged_perceptron_tagger_eng')
+        return nltk.pos_tag
+    except Exception:
+        return None
+
+
+def filter_english_nouns(words: list[str], *, tagger=_UNSET) -> list[str]:
     """词性过滤：只保留英文名词/名词短语。
 
     优先使用 NLTK POS tagging。NLTK 不可用时使用后缀规则降级方案。
@@ -198,16 +212,13 @@ def filter_english_nouns(words: list[str]) -> list[str]:
     if not words:
         return []
 
-    # Use an already installed NLTK model only. Runtime analysis must never
-    # perform an implicit network download or silently change the environment.
-    try:
-        import nltk
-        nltk.data.find('taggers/averaged_perceptron_tagger_eng')
-        tagged = nltk.pos_tag(words)
-        # 只保留名词：NN, NNS, NNP, NNPS
-        return [w for w, tag in tagged if tag.startswith('NN') and w not in STOP_WORDS]
-    except Exception:
-        pass
+    if tagger is _UNSET:
+        tagger = _local_tagger()
+    if tagger is not None:
+        try:
+            return [w for w, tag in tagger(words) if tag.startswith('NN') and w not in STOP_WORDS]
+        except Exception:
+            pass
 
     # 降级：后缀规则 + 例外表
     result = []
@@ -230,17 +241,72 @@ def filter_english_nouns(words: list[str]) -> list[str]:
 
 
 def document_terms(text: str, stopwords: Optional[set[str]] = None,
-                   pos_filter: bool = True, min_len: int = 2) -> list[str]:
+                   pos_filter: bool = True, min_len: int = 2, *, tagger=_UNSET) -> list[str]:
     """Normalize one document while retaining both Chinese and English terms."""
     words = filter_stopwords(tokenize_text(str(text).lower(), min_len=min_len), stopwords)
     if not pos_filter:
         return words
     english = [word for word in words if re.fullmatch(r"[a-zA-Z][a-zA-Z-]*", word)]
-    allowed_english = set(filter_english_nouns(english))
+    allowed_english = set(filter_english_nouns(english, tagger=tagger))
     return [
         word for word in words
         if not re.fullmatch(r"[a-zA-Z][a-zA-Z-]*", word) or word in allowed_english
     ]
+
+
+def term_reader(stopwords=None, pos_filter=True, min_len=2):
+    """Keep a bounded cache within one field, analysis and dictionary configuration."""
+    tagger = _local_tagger() if pos_filter else None
+    extra = frozenset(stopwords or ())
+
+    @lru_cache(maxsize=2048)
+    def read(text):
+        return tuple(document_terms(text, extra, pos_filter, min_len, tagger=tagger))
+
+    return lambda text: read(text) if len(text) <= 2048 else read.__wrapped__(text)
+
+
+class KeywordStatistics:
+    """Merge TF and DF counts without retaining the corpus or crossing document boundaries."""
+
+    def __init__(self):
+        self.documents = 0
+        self.tf, self.df = Counter(), Counter()
+        self.pair_tf, self.pair_df = Counter(), Counter()
+
+    def add(self, words, count=1):
+        self.documents += count
+        for word, occurrences in Counter(words).items():
+            self.tf[word] += occurrences * count
+            self.df[word] += count
+        for pair, occurrences in Counter(zip(words, words[1:])).items():
+            self.pair_tf[pair] += occurrences * count
+            self.pair_df[pair] += count
+
+    def _items(self, min_phrase_support, min_stickiness):
+        for word, df in self.df.items():
+            yield {
+                "word": word, "document_frequency": df, "term_frequency": self.tf[word],
+                "document_ratio": round(df / self.documents, 6), "term_type": "unigram",
+            }
+        minimum = min_phrase_support or max(2, int(self.documents * 0.002))
+        for (first, second), frequency in self.pair_tf.items():
+            df = self.pair_df[(first, second)]
+            if df < minimum:
+                continue
+            stickiness = frequency ** 2 / max(self.tf[first] * self.tf[second], 1)
+            if stickiness >= min_stickiness:
+                yield {
+                    "word": f"{first}_{second}", "document_frequency": df,
+                    "term_frequency": frequency, "document_ratio": round(df / self.documents, 6),
+                    "term_type": "phrase", "stickiness": round(stickiness, 6),
+                }
+
+    def ranked(self, top_n, min_phrase_support=None, min_stickiness=0.5):
+        return nsmallest(
+            top_n, self._items(min_phrase_support, min_stickiness),
+            key=lambda item: (-item["document_frequency"], -item["term_frequency"], item["word"]),
+        )
 
 
 def extract_keyword_statistics(
@@ -249,54 +315,12 @@ def extract_keyword_statistics(
     min_phrase_support: int | None = None, min_stickiness: float = 0.5,
 ) -> list[dict]:
     """Return document-aware unigram and phrase statistics."""
-    from collections import Counter
-
-    documents = [document_terms(text, stopwords, pos_filter) for text in texts if text]
-    if not documents:
-        return []
-    term_frequency: Counter = Counter()
-    document_frequency: Counter = Counter()
-    bigram_frequency: Counter = Counter()
-    bigram_document_frequency: Counter = Counter()
-    for words in documents:
-        term_frequency.update(words)
-        document_frequency.update(set(words))
-        bigrams = list(zip(words, words[1:]))
-        bigram_frequency.update(bigrams)
-        bigram_document_frequency.update(set(bigrams))
-
-    minimum = min_phrase_support or max(2, int(len(documents) * 0.002))
-    stats = [
-        {
-            "word": word,
-            "document_frequency": int(df),
-            "term_frequency": int(term_frequency[word]),
-            "document_ratio": round(df / len(documents), 6),
-            "term_type": "unigram",
-        }
-        for word, df in document_frequency.items()
-    ]
-    for (first, second), frequency in bigram_frequency.items():
-        df = bigram_document_frequency[(first, second)]
-        if df < minimum:
-            continue
-        stickiness = (frequency * frequency) / max(
-            term_frequency[first] * term_frequency[second], 1,
-        )
-        if stickiness < min_stickiness:
-            continue
-        stats.append({
-            "word": f"{first}_{second}",
-            "document_frequency": int(df),
-            "term_frequency": int(frequency),
-            "document_ratio": round(df / len(documents), 6),
-            "term_type": "phrase",
-            "stickiness": round(stickiness, 6),
-        })
-    stats.sort(key=lambda item: (
-        -item["document_frequency"], -item["term_frequency"], item["word"],
-    ))
-    return stats[:top_n]
+    read = term_reader(stopwords, pos_filter)
+    statistics = KeywordStatistics()
+    for text in texts:
+        if text:
+            statistics.add(read(str(text)))
+    return statistics.ranked(top_n, min_phrase_support, min_stickiness)
 
 
 def extract_keywords(texts: list[str],

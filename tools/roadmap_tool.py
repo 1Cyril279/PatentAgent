@@ -103,7 +103,7 @@ def _family_citation_route(df):
     import networkx as nx
 
     rows = {
-        str(row.get("patent_number", "")): row for _, row in df.iterrows()
+        str(row.get("patent_number", "")): row for row in df.to_dict("records")
         if str(row.get("patent_number", "")).strip()
     }
     family_for = {

@@ -1,4 +1,5 @@
 import type { RunReview } from "./ReviewControls";
+import { memo } from "react";
 import { User, Bot, Lightbulb, Loader2, RefreshCw, AlertTriangle, ListChecks } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import { ToolStepCard } from "./ToolStepCard";
@@ -7,7 +8,7 @@ import { normalizeAssistantContent } from "../finalAnswer";
 import { intentLabel, localizeErrorMessage, recommendationCategoryLabel, toolLabel, toolOrTextLabel } from "../uiLabels";
 import { useI18n } from "../i18n";
 
-export function MessageBubble({ message, onRetry, onReview, onFollowup, onResynthesize }: {
+export const MessageBubble = memo(function MessageBubble({ message, onRetry, onReview, onFollowup, onResynthesize }: {
   message: Message;
   onReview?: RunReview;
   onRetry?: (step: ToolStep) => void;
@@ -163,4 +164,4 @@ export function MessageBubble({ message, onRetry, onReview, onFollowup, onResynt
       </div>
     </div>
   );
-}
+});

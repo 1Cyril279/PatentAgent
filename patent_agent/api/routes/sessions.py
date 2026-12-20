@@ -24,14 +24,10 @@ def _service(container: AppContainer) -> ConversationService:
     return container.conversation_service
 
 
-def _fingerprint(container: AppContainer) -> str:
-    return container.store.dataset_fingerprint() if container.store else "empty"
-
-
 @router.post("")
 async def create_session(req: SessionCreateRequest = SessionCreateRequest(), container: AppContainer = Depends(get_container)):
     store = container.store
-    version_id = req.dataset_version_id or (store.snapshot().version_id if store else "")
+    version_id = req.dataset_version_id
     if req.dataset_version_id:
         if not container.dataset_runtime:
             raise HTTPException(503, "数据集运行时尚未初始化")
@@ -39,7 +35,13 @@ async def create_session(req: SessionCreateRequest = SessionCreateRequest(), con
             store = await container.dataset_runtime.get(req.dataset_version_id)
         except KeyError as exc:
             raise HTTPException(404, "数据集版本不存在") from exc
-    fingerprint = store.dataset_fingerprint() if store else "empty"
+    if store and not version_id:
+        snapshot = store.snapshot()
+        version_id = snapshot.version_id
+        fingerprint = snapshot.content_hash
+    else:
+        fingerprint = store.dataset_fingerprint() if store else "empty"
+        version_id = version_id or ""
     return await _service(container).create(req.name, fingerprint, version_id)
 
 
@@ -49,9 +51,16 @@ async def list_sessions(container: AppContainer = Depends(get_container)):
 
 
 @router.get("/{session_id}")
-async def get_session(session_id: str, container: AppContainer = Depends(get_container)):
+async def get_session(
+    session_id: str, container: AppContainer = Depends(get_container), *,
+    message_limit: int | None = None, before_id: int | None = None,
+):
+    if message_limit is not None and not 1 <= message_limit <= 100:
+        raise HTTPException(422, "message_limit 必须在 1 到 100 之间")
+    if before_id is not None and (before_id < 1 or message_limit is None):
+        raise HTTPException(422, "before_id 需要配合 message_limit 使用")
     try:
-        detail = await _service(container).get(session_id, _fingerprint(container))
+        detail = await _service(container).get(session_id, message_limit=message_limit, before_id=before_id)
         return detail
     except KeyError as exc:
         raise HTTPException(404, "会话不存在") from exc

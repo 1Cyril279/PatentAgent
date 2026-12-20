@@ -1,5 +1,5 @@
 import { quickToolStep } from "./features/tools/quickToolStep";
-import { useState, useEffect, useRef } from "react";
+import { useCallback, useState, useEffect, useLayoutEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   Database, Download, Send,
@@ -11,7 +11,7 @@ import { LLMAdvancedSettings } from "./components/LLMAdvancedSettings";
 import { localizeErrorMessage, toolLabel } from "./uiLabels";
 import {
   fetchHealth, runTool, streamChat,
-  createSession, fetchSessions, fetchSession, renameSession, deleteSession,
+  createSession, fetchSessions, fetchSessionPage, renameSession, deleteSession,
   resynthesizeTurn, fetchProviderProfiles, disconnectLLM,
   fetchTask, streamTaskEvents,
 } from "./api";
@@ -33,6 +33,13 @@ import { QuickToolReturnPrompt } from "./features/tools/QuickToolReturnPrompt";
 import { useI18n, type TranslationKey, type TranslationParams } from "./i18n";
 
 const QUICK_TOOL_CHAT_PROMPT_KEY = "patentagent_skip_quick_tool_chat_prompt";
+
+// History rows keep stable callbacks but always use the active session and tool state.
+function useCurrentHandler<Args extends unknown[]>(handler: (...args: Args) => void) {
+  const current = useRef(handler);
+  useLayoutEffect(() => { current.current = handler; });
+  return useCallback((...args: Args) => current.current(...args), []);
+}
 
 type AppError = { key: TranslationKey; params?: TranslationParams } | { raw: string };
 
@@ -127,6 +134,11 @@ export default function App() {
   const activeTurnIdRef = useRef<string | null>(null);
   const sessionInitializationStartedRef = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  const previousHeight = useRef<number | null>(null);
+  const [beforeId, setBeforeId] = useState<number | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
 
   useEffect(() => {
     const onPopState = () => {
@@ -156,11 +168,12 @@ export default function App() {
 
 
   useEffect(() => {
-    if (sessionInitializationStartedRef.current) return;
+    if (sessionInitializationStartedRef.current || sessionsQuery.isPending) return;
     sessionInitializationStartedRef.current = true;
     const initializeSessions = async () => {
       try {
-        const listed = (await fetchSessions()).sessions;
+        if (sessionsQuery.isError) throw sessionsQuery.error;
+        const listed = sessionsQuery.data.sessions;
         const pathSession = window.location.pathname.startsWith("/chat/")
           ? decodeURIComponent(window.location.pathname.slice("/chat/".length)) : "";
         let selected = pathSession === "new" ? "" : pathSession;
@@ -184,12 +197,17 @@ export default function App() {
       }
     };
     initializeSessions();
-  }, [queryClient, setMessages, t]);
+  }, [queryClient, sessionsQuery.data, sessionsQuery.error, sessionsQuery.isPending, t]);
 
   // Auto-scroll
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+  useLayoutEffect(() => {
+    if (previousHeight.current !== null && scroller.current) {
+      scroller.current.scrollTop += scroller.current.scrollHeight - previousHeight.current;
+      previousHeight.current = null;
+    } else if (followLatest.current) {
+      messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
+    }
+  }, [messages, route]);
 
   const refreshSessionList = async () => {
     const result = await fetchSessions();
@@ -205,11 +223,31 @@ export default function App() {
   };
 
   const sessionBusy = switching || mutating || isStreaming || Boolean(quickToolLoading);
-  const restore = (detail: Awaited<ReturnType<typeof fetchSession>>, id: string) => {
+  const restore = (detail: Awaited<ReturnType<typeof fetchSessionPage>>, id: string) => {
     const restored = messagesFromSession(detail);
+    setBeforeId(detail.before_id ?? null);
+    previousHeight.current = null;
+    followLatest.current = true;
     setPendingClarificationTurnId([...restored].reverse().find(m => m.clarification)?.clarification?.turnId);
     setMessages(restored.length ? restored : [{id:"welcome-" + id, role:"assistant", content:""}]);
   };
+
+  async function loadOlder() {
+    if (!beforeId || loadingOlder || sessionBusy) return;
+    const request = sessionSwitchRequestRef.current;
+    setLoadingOlder(true);
+    try {
+      const page = await fetchSessionPage(activeSessionId, beforeId);
+      if (request !== sessionSwitchRequestRef.current || activeSessionId !== currentId.current) return;
+      const older = messagesFromSession(page);
+      previousHeight.current = scroller.current?.scrollHeight ?? null;
+      followLatest.current = false;
+      setBeforeId(page.before_id ?? null);
+      setMessages(current => [...older, ...current]);
+    } catch (e) {
+      if (request === sessionSwitchRequestRef.current) setError({ raw: String(e) });
+    } finally { setLoadingOlder(false); }
+  }
 
   async function handleSwitchSession(id: string, fromHistory = false) {
     if (isStreaming || quickToolLoading || (!fromHistory && id === currentId.current)) return;
@@ -219,7 +257,7 @@ export default function App() {
     setError(null);
     setFailedSession("");
     try {
-      const detail = await fetchSession(id);
+      const detail = await fetchSessionPage(id);
       if (request !== sessionSwitchRequestRef.current) return;
       currentId.current = id;
       setActiveSessionId(id);
@@ -386,6 +424,7 @@ export default function App() {
     setError(null);
     setIsStreaming(true);
 
+    followLatest.current = true;
     // Add user message
     const userMsg: Message = {
       id: "u-" + Date.now(),
@@ -561,7 +600,7 @@ export default function App() {
         }
       },
       () => setIsStreaming(false),
-      (err) => {
+      (err, afterEventId) => {
         updateAgent(m => ({
           ...m,
           streamStatus: undefined,
@@ -582,7 +621,7 @@ export default function App() {
           const generation = sessionSwitchRequestRef.current;
           const valid = () => generation === sessionSwitchRequestRef.current && activeSessionId === currentId.current;
           const recover = async () => {
-            const detail = await fetchSession(activeSessionId);
+            const detail = await fetchSessionPage(activeSessionId);
             if (valid()) restore(detail, activeSessionId);
           };
           void fetchTask(recoverTurnId).then(task => {
@@ -595,7 +634,7 @@ export default function App() {
               if ("type" in payload && payload.type === "done") {
                 if (valid()) void recover().catch(e => valid() && setError({raw:String(e)}));
               }
-            });
+            }, afterEventId);
           }).catch(() => undefined);
         }
       },
@@ -652,11 +691,15 @@ export default function App() {
     }
   };
 
+  const onReview = useCurrentHandler(handleQuickTool);
+  const onRetry = useCurrentHandler((step: ToolStep) => handleQuickTool(step.tool, step.parameters || {}));
+  const onFollowup = useCurrentHandler(handleSendMessage);
+  const onResynthesize = useCurrentHandler(handleResynthesize);
   const activeSession = sessions.find(session => session.id === activeSessionId);
   const activeVersionId = activeSessionId ? activeSession?.dataset_version_id || "" : healthQuery.data?.dataset_snapshot?.version_id || "";
   const activeDataset = datasets.find(dataset => {
     const version = dataset.latest_version.id || dataset.latest_version.version_id;
-    return version === activeVersionId;
+    return dataset.id === activeSession?.bound_dataset_id || version === activeVersionId;
   });
   const hasUserConversation = messages.some(message => message.role === "user");
 
@@ -670,7 +713,6 @@ export default function App() {
     }
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: datasetKeys.all }),
-      queryClient.invalidateQueries({ queryKey: datasetKeys.summary }),
       queryClient.invalidateQueries({ queryKey: sessionKeys.all }),
       queryClient.invalidateQueries({ queryKey: toolKeys.all }),
       queryClient.invalidateQueries({ queryKey: ["capabilities"] }),
@@ -678,7 +720,7 @@ export default function App() {
     ]);
     if (rebound && activeSessionId === currentId.current) {
       const generation = sessionSwitchRequestRef.current;
-      const detail = await fetchSession(activeSessionId).catch(error=>{
+      const detail = await fetchSessionPage(activeSessionId).catch(error=>{
         setFailedSession(activeSessionId);
         throw error;
       });
@@ -716,10 +758,16 @@ export default function App() {
         <button className="text-blue-700" onClick={handleReturnToChat}>{en ? "View in chat" : "回到聊天页面"}</button>
       </div>}
       {route === "chat" && <section className="flex h-full min-w-0 flex-col bg-slate-50">
-        <div className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8">
+        <div ref={scroller} className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8" onScroll={event => {
+          const el = event.currentTarget;
+          followLatest.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 48;
+        }}>
           <div className="mx-auto max-w-[1120px] space-y-4 pb-8">
+            {beforeId && <button disabled={loadingOlder || sessionBusy} className="block mx-auto text-sm text-blue-700 disabled:opacity-50" onClick={loadOlder}>
+              {en ? "Load earlier messages" : "加载更早的消息"}
+            </button>}
             {!hasUserConversation && capabilities.length > 0 && <div className="rounded-3xl border border-blue-100 bg-gradient-to-br from-white to-blue-50/70 p-5 shadow-sm"><div className="mb-4"><div className="text-xs font-semibold uppercase tracking-widest text-blue-600">{t("home.dispatcher")}</div><h1 className="mt-1 text-xl font-bold text-slate-900">{t("home.title")}</h1><p className="mt-1 text-sm text-slate-500">{t("home.subtitle")}</p></div><CapabilityCards capabilities={capabilities} onPrompt={choosePrompt} compact /></div>}
-            {messages.map(msg => <MessageBubble key={msg.id} message={msg} onReview={handleQuickTool} onRetry={step => handleQuickTool(step.tool, step.parameters || {})} onFollowup={(text, replyToTurnId) => handleSendMessage(text, replyToTurnId)} onResynthesize={handleResynthesize} />)}
+            {messages.map(msg => <MessageBubble key={msg.id} message={msg} onReview={onReview} onRetry={onRetry} onFollowup={onFollowup} onResynthesize={onResynthesize} />)}
             <div ref={messagesEndRef} />
           </div>
         </div>
@@ -727,7 +775,7 @@ export default function App() {
           <div className="mx-auto max-w-[860px]"><div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400"><span className="min-w-0 truncate">{t("chat.dataVersion", { dataset: activeDataset?.name || t("chat.defaultDataset"), version: activeVersionId ? activeVersionId.slice(-8) : t("chat.unbound") })}</span><button onClick={() => navigate("capabilities")} className="shrink-0 text-blue-600">{t("chat.viewAllCapabilities")}</button></div><div className="flex items-end gap-2 rounded-2xl border border-slate-200 bg-white p-2 pl-4 shadow-[0_2px_12px_rgba(0,0,0,0.06)] focus-within:border-blue-300"><textarea value={inputText} onChange={event => setInputText(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); handleSendMessage(); } }} placeholder={backendOnline === false ? t("chat.placeholder.backendOffline") : !llmConfigured ? t("chat.placeholder.llmMissing") : !dataSummary ? t("chat.placeholder.datasetMissing") : t("chat.placeholder.input")} className="max-h-32 min-h-[44px] w-full min-w-0 resize-none bg-transparent py-3 text-sm text-slate-700 focus:outline-none" disabled={sessionBusy || !activeSessionId || backendOnline === false} rows={1} />{isStreaming ? <button onClick={handleStopStreaming} aria-label={en ? "Stop analysis" : "停止分析"} className="mb-1 shrink-0 rounded-xl bg-rose-500 p-2.5 text-white"><Square className="h-4 w-4 fill-current" /></button> : <button onClick={() => handleSendMessage()} aria-label={t("chat.send")} disabled={sessionBusy || !inputText.trim() || !activeSessionId} className="mb-1 shrink-0 rounded-xl bg-blue-600 p-2.5 text-white disabled:opacity-40"><Send className="h-4 w-4" /></button>}</div><div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[10px] text-slate-400"><button onClick={() => setResponseMode(responseMode === "detailed" ? "concise" : "detailed")} className="rounded border border-slate-200 px-2 py-1">{t("chat.responseMode", { mode: responseMode === "detailed" ? t("chat.detailed") : t("chat.concise") })}</button>{lastUserQuery && !isStreaming && <button onClick={() => handleSendMessage(lastUserQuery)} className="rounded border border-slate-200 px-2 py-1">{t("chat.retryLast")}</button>}<button onClick={() => navigate("reports")} className="flex items-center gap-1 rounded border border-slate-200 px-2 py-1"><Download className="h-3 w-3" />{t("chat.report")}</button></div></div>
         </div>
       </section>}
-      {route === "datasets" && <DatasetsPage busy={sessionBusy} onBinding={setMutating} datasets={datasets} activeSessionId={activeSessionId} activeVersionId={activeVersionId} onChanged={refreshDatasetState} onError={message => setError({ raw: message })} />}
+      {route === "datasets" && <DatasetsPage busy={sessionBusy} onBinding={setMutating} datasets={datasets} activeSessionId={activeSessionId} activeVersionId={activeVersionId} activeDatasetId={activeSession?.bound_dataset_id} onChanged={refreshDatasetState} onError={message => setError({ raw: message })} />}
       {route === "capabilities" && <CapabilitiesPage capabilities={capabilities} tools={availableTools} searchStatus={searchStatusQuery.data} loadingTool={quickToolLoading} isStreaming={sessionBusy || summaryQuery.isPending} onPrompt={choosePrompt} onRun={handleQuickTool} />}
       {route === "reports" && <ReportsPage sessionName={activeSession?.name} activeSessionId={sessionBusy ? "" : activeSessionId} onError={message => setError({ raw: message })} />}
       {route === "settings" && <SettingsPage skipPrompt={skipQuickToolChatPrompt} onSkipPrompt={handleQuickToolPromptPreference} profile={selectedProfile} connected={llmConfigured} onOpen={() => setShowAdvancedLLM(true)} onDisconnect={handleDisconnectLLM} />}

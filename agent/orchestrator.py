@@ -33,7 +33,7 @@ from agent.prompts import (
 from models.session import Session, ToolExecution
 from models.analysis_results import AnalysisResult, GenericAnalysisResult, StrategyReport
 from storage.datastore import PatentDataStore
-from tools.base import ToolRegistry
+from tools.base import ResourceLimitError, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +280,9 @@ class PatentAgentOrchestrator:
         from patent_agent.application.monitoring import baseline_identity
         monitor_baselines = {str(i): baseline_identity(c.get("params") or c.get("arguments") or c.get("parameters") or {}, storage)
             for i, c in enumerate(plan.tool_calls) if (c.get("tool_name") or c.get("name")) == "monitor_patent_changes"}
+        # Check the live version after planning, including after an approval wait.
+        # Use the same read for the plan emitted to the client.
+        plan_version = (await asyncio.to_thread(storage.snapshot)).version_id
         approved_calls_list = []
         if approval_granted and approved_plan:
             import json
@@ -287,7 +290,7 @@ class PatentAgentOrchestrator:
             def call_signature(calls):
                 return [(c.get("name") or c.get("tool_name"), c.get("arguments") or c.get("params") or {}) for c in calls]
             same_calls = json.dumps(call_signature(prior_calls), sort_keys=True) == json.dumps(call_signature(plan.tool_calls), sort_keys=True)
-            same_version = approved_plan.get("dataset_version_id") == storage.snapshot().version_id
+            same_version = approved_plan.get("dataset_version_id") == plan_version
             if same_calls and same_version:
                 plan.requires_confirmation = False
                 approved_calls_list = prior_calls
@@ -300,7 +303,7 @@ class PatentAgentOrchestrator:
             "type": "plan", "steps": plan.steps, "chain_id": "",
             "turn_id": turn_id, "decision_source": plan.decision_source,
             "tool_calls": plan.tool_calls,
-            "dataset_version_id": storage.snapshot().version_id,
+            "dataset_version_id": plan_version,
             "monitor_baselines": monitor_baselines,
             "reused_evidence": [item.get("id") for item in plan.reused_evidence],
             "validation_status": plan.validation_status,
@@ -533,7 +536,8 @@ class PatentAgentOrchestrator:
         historical_evidence: list[dict], allow_over_budget: bool = False,
     ) -> AnalysisPlan:
         """One model call performs intent understanding and real tool selection."""
-        catalog = self.tools.get_all_schemas(storage, for_llm=True)
+        catalog = await asyncio.to_thread(self.tools.get_all_schemas, storage, for_llm=True)
+        capabilities = {item["name"]: item["availability"] for item in catalog}
         callable_tools = [
             {key: item[key] for key in ("name", "description", "parameters")}
             for item in catalog if item["availability"]["available"]
@@ -543,7 +547,7 @@ class PatentAgentOrchestrator:
         for item in catalog:
             capability_lines.append(
                 f"- {item['name']} | available={item['availability']['available']} | "
-                f"cost={item['cost_weight']} | {item['description']}"
+                f"cost={item['cost_weight']}"
             )
         evidence_index = [
             {
@@ -551,13 +555,24 @@ class PatentAgentOrchestrator:
                 "turn_id": item.get("turn_id"),
                 "tool": item.get("tool_name"),
                 "parameters": item.get("parameters", {}),
-                "summary": (item.get("result") or {}).get("summary", ""),
-                "question": item.get("user_message", ""),
+                "summary": str((item.get("result") or {}).get("summary") or "")[:512],
+                "question": str(item.get("user_message") or "")[:512],
             }
             for item in historical_evidence[:20]
         ]
-        dataset = storage.get_summary()
-        audit = storage.audit()
+        dataset = await asyncio.to_thread(storage.get_summary)
+        # Never serialize import manifests, raw application evidence, diagnostics
+        # or per-record provenance into the selector prompt.
+        quality = await asyncio.to_thread(storage.audit)
+        audit = {key: quality[key] for key in (
+            "adapter", "total_patents", "field_coverage", "data_as_of",
+            "application_evidence_count", "source_capabilities",
+            "unsupported_conclusions", "warnings",
+        ) if key in quality}
+        audit["unavailable_tools"] = {
+            name: capability.get("reason") for name, capability in capabilities.items()
+            if not capability["available"]
+        }
         system = (
             "You are PatentAgent's tool-selection controller. Analyze the user's original "
             "request and choose only the minimum necessary tools using actual function calls. "
@@ -680,7 +695,7 @@ class PatentAgentOrchestrator:
                 except KeyError:
                     validation_errors.append(f"unknown tool {name}")
                     continue
-                capability = tool.availability(storage)
+                capability = capabilities[name]
                 if not capability["available"]:
                     validation_errors.append(f"{name} unavailable: {capability['reason']}")
                     continue
@@ -690,6 +705,9 @@ class PatentAgentOrchestrator:
                 }
                 try:
                     args = tool.validate_params(args)
+                except ResourceLimitError:
+                    # A resource refusal cannot be repaired by changing user filters.
+                    raise
                 except ValueError as exc:
                     validation_errors.append(f"{name}: {exc}")
                     continue
@@ -1688,10 +1706,10 @@ class PatentAgentOrchestrator:
                     await on_execution(execution)
                 return execution
             except Exception as e:
-                error_msg = str(e)
+                error_msg = str(e) or ("工具执行超时" if isinstance(e, TimeoutError) else type(e).__name__)
                 self.state = AgentState.EXECUTION_ERROR
 
-                if attempt < self.max_retries:
+                if attempt < self.max_retries and not isinstance(e, (ResourceLimitError, TimeoutError, PermissionError)):
                     # 尝试让 LLM 修正参数（RETRYABLE 路径）
                     retry_params = await self._suggest_retry_params(
                         tool_name, params, error_msg,

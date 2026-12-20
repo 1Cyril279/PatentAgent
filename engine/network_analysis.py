@@ -10,6 +10,12 @@ from models.analysis_results import CoOccurrenceResult, NetworkResult
 
 def compute_co_occurrence(df: pd.DataFrame) -> CoOccurrenceResult:
     """申请人合作共现边权重"""
+    from math import comb
+    from tools.runtime import ResourceLimitError
+    pairs = sum(comb(sum(bool(a.strip()) for a in apps.split(";")), 2)
+                for apps in df["applicants"].dropna())
+    if pairs > 1_000_000:
+        raise ResourceLimitError(f"合作网络需展开 {pairs:,} 对，超过 100 万对预算，请缩小范围")
     edge_weights = Counter()
     for apps in df['applicants'].dropna():
         app_list = [a.strip() for a in apps.split(';') if a.strip()]

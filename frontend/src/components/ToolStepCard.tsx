@@ -1,5 +1,5 @@
 import type { RunReview } from "./ReviewControls";
-import { lazy, Suspense, useState } from "react";
+import { lazy, memo, Suspense, useState } from "react";
 import { Loader2, CheckCircle2, XCircle, ChevronDown, ChevronRight, AlertTriangle } from "lucide-react";
 import type { ToolStep } from "../types";
 import { formatDisplayJson, localizeErrorMessage, originLabel, statusLabel, toolLabel } from "../uiLabels";
@@ -9,7 +9,7 @@ const VisualizationPanel = lazy(() => import("./VisualizationPanel").then(module
   default: module.VisualizationPanel,
 })));
 
-export function ToolStepCard({ step, onRetry, onReview }: { step: ToolStep; onReview?: RunReview; onRetry?: (step: ToolStep) => void }) {
+export const ToolStepCard = memo(function ToolStepCard({ step, onRetry, onReview }: { step: ToolStep; onReview?: RunReview; onRetry?: (step: ToolStep) => void }) {
   const [expanded, setExpanded] = useState(true);
   const [warningsExpanded, setWarningsExpanded] = useState(false);
   const { locale, t } = useI18n();
@@ -81,4 +81,4 @@ export function ToolStepCard({ step, onRetry, onReview }: { step: ToolStep; onRe
       )}
     </div>
   );
-}
+});

@@ -1,9 +1,16 @@
 """Tool: NLP 文本分析 — 词云、词频、关键词、突发词"""
 
 from tools.base import Tool, tool_registry
+from tools.runtime import checkpoint
 from storage.datastore import PatentDataStore
 from engine import nlp
 from models.analysis_results import WordFreqResult, BurstTermResult, YearlyKeywordsResult
+
+
+def _batches(storage, columns):
+    for batch in storage.iter_batches(columns):
+        checkpoint()
+        yield batch
 
 
 class NLPWordCloudTool(Tool):
@@ -27,10 +34,9 @@ class NLPWordCloudTool(Tool):
 
     async def execute(self, storage: PatentDataStore,
                       text_source: str = "title") -> WordFreqResult:
-        df = storage.get_all()
-        texts = df[text_source].dropna().tolist()
-        result = nlp.compute_word_frequency(texts, top_n=100)
-        return result
+        batches = (batch[text_source].dropna() for batch in _batches(storage, [text_source])
+                   if text_source in batch)
+        return nlp.word_frequency_batches(batches, top_n=100)
 
 
 class BurstTermTool(Tool):
@@ -45,18 +51,12 @@ class BurstTermTool(Tool):
     evidence_level = "engineering_heuristic"
 
     async def execute(self, storage: PatentDataStore) -> BurstTermResult:
-        df = storage.get_columns(['year', 'title', 'abstract'])
-        # 保留文档边界，用文档频率抑制重复模板和低支持噪声。
-        df['_text'] = df['title'].fillna('') + ' ' + df['abstract'].fillna('')
-        yearly_texts = (
-            df.groupby('year')['_text']
-            .apply(list)
-            .to_dict()
-        )
-        yearly_texts = {int(k): v for k, v in yearly_texts.items()
-                        if not (isinstance(k, float) and k != k)}
-        result = nlp.compute_burst_terms(yearly_texts, top_n=20)
-        return result
+        def by_year():
+            for batch in _batches(storage, ["year", "title", "abstract"]):
+                texts = batch.title.fillna("") + " " + batch.abstract.fillna("")
+                for year, group in texts.groupby(batch.year, sort=False):
+                    yield int(year), group
+        return nlp.burst_term_batches(by_year(), top_n=20)
 
 
 class YearlyKeywordsTool(Tool):
@@ -80,9 +80,7 @@ class YearlyKeywordsTool(Tool):
 
     async def execute(self, storage: PatentDataStore,
                       text_source: str = "title") -> YearlyKeywordsResult:
-        df = storage.get_all()
-        result = nlp.compute_yearly_keywords(df, text_col=text_source, top_n=10)
-        return result
+        return nlp.yearly_keyword_batches(_batches(storage, ["year", text_source]), text_source, top_n=10)
 
 
 tool_registry.register(NLPWordCloudTool())

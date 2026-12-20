@@ -200,13 +200,14 @@ class Tool(ABC):
     def _dataset_gate_failures(self, storage: PatentDataStore) -> list[str]:
         failures: list[str] = []
         if self.name == "analyze_clustering":
-            df = storage.get_columns(["title", "abstract"])
-            title = df.get('title')
-            abstract = df.get('abstract')
-            if title is None or abstract is None:
-                return ["聚类至少需要 100 条有效文本"]
-            valid = ((title.fillna('').astype(str).str.len() +
-                      abstract.fillna('').astype(str).str.len()) > 10).sum()
+            valid = 0
+            for batch in storage.iter_batches(["title", "abstract"]):
+                if "title" not in batch or "abstract" not in batch:
+                    break
+                valid += ((batch.title.fillna('').astype(str).str.len() +
+                           batch.abstract.fillna('').astype(str).str.len()) > 10).sum()
+                if valid >= 100:
+                    break
             if int(valid) < 100:
                 failures.append("聚类至少需要 100 条有效文本")
         elif self.name == "analyze_co_network":
@@ -301,9 +302,6 @@ class Tool(ABC):
         if self.name == "monitor_patent_changes" and execution_storage is not storage:
             execution_storage._version_id_override = (identity := storage.snapshot()).version_id
             execution_storage._dataset_id_override = identity.dataset_id
-        capability = self.availability(execution_storage)
-        if not capability["available"]:
-            raise ValueError(capability["reason"] or "当前数据无法执行该工具")
         input_records = execution_storage.record_count
         if input_records > self.max_input_records:
             raise ResourceLimitError(
@@ -321,6 +319,12 @@ class Tool(ABC):
                 f"工具 {self.name} 输入数据约 {estimated_input_mb:g} MiB，超过内存预算 "
                 f"{self.memory_budget_mb:g} MiB；请先使用 scope 缩小范围。"
             )
+        if self.name in {"analyze_patent_valuation", "analyze_tech_roadmap", "analyze_citation_network"}:
+            from engine.citation import check_graph_budget
+            check_graph_budget(execution_storage, self.memory_budget_mb)
+        capability = self.availability(execution_storage)
+        if not capability["available"]:
+            raise ValueError(capability["reason"] or "当前数据无法执行该工具")
         return scope, execution_storage, capability, estimated_input_mb
 
     def _finish(self, storage, clean, prepared, execute_params, result, elapsed_ms):

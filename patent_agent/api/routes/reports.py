@@ -1,5 +1,6 @@
 """Report export route backed by the report application service."""
 
+import asyncio
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse
 from html import escape
@@ -80,20 +81,24 @@ def _repo(container: AppContainer):
     return container.conversation_store
 
 
+@router.get("/sessions/{session_id}/report-turns")
+async def list_report_turns(session_id: str, container: AppContainer = Depends(get_container)):
+    try:
+        return {"turns": await _repo(container).list_report_turns(session_id)}
+    except KeyError as exc:
+        raise HTTPException(404, "会话不存在") from exc
+
+
 @router.post("/reports")
 async def create_report(
     req: CreateReportRequest, container: AppContainer = Depends(get_container),
 ):
     repo = _repo(container)
     try:
-        detail = await repo.get_session_detail(req.session_id)
+        detail = await repo.report_detail(req.session_id, req.turn_id)
     except KeyError as exc:
         raise HTTPException(404, "会话不存在") from exc
-    generator = ReportGenerator()
-    selected_turns = [
-        turn for turn in detail.get("turns", [])
-        if not req.turn_id or turn.get("id") == req.turn_id
-    ]
+    selected_turns = detail["turns"]
     if req.turn_id and not selected_turns:
         raise HTTPException(404, "会话中不存在指定轮次")
     executions_by_turn = {}
@@ -115,10 +120,26 @@ async def create_report(
 
     if not selected_turns:
         version_ids[detail["session"].get("dataset_version_id")] = None
+    versions = await repo.report_versions(version_ids)
+    html = await asyncio.to_thread(
+        _render_report, req, selected_turns, executions_by_turn, source_version, version_ids, versions,
+    )
+    report_id = await repo.save_report(req.title, html, req.session_id, req.turn_id)
+    return {
+        "report": {
+            "id": report_id, "session_id": req.session_id,
+            "turn_id": req.turn_id, "title": req.title, "format": "html",
+            "download_url": f"/api/reports/{report_id}",
+        }
+    }
+
+
+def _render_report(req, selected_turns, executions_by_turn, source_version, version_ids, versions):
+    generator = ReportGenerator()
     dataset_meta = [f"会话 ID: {req.session_id}"]
+    licenses = {}
     for version_id in version_ids:
-        version = await repo.get_dataset_version(version_id) if version_id else None
-        version_ids[version_id] = version
+        version = versions.get(version_id)
         dataset_meta.append(f"数据版本: {version_id or '未记录'}")
         if version:
             dataset_meta.extend([
@@ -127,6 +148,12 @@ async def create_report(
                 f"数据适配器: {version.get('adapter', 'unknown')}",
                 f"内容哈希: {version.get('content_hash', '')}",
             ])
+            source = version.get("import_report") or {}
+            dataset_meta.append("来源/许可/缺口: " + json.dumps(source, ensure_ascii=False))
+            licenses[version_id] = json.dumps({
+                key: source[key] for key in ("license", "license_note", "source_formats")
+                if key in source
+            }, ensure_ascii=False)
     generator.add_section("报告与数据范围", "\n".join(dataset_meta))
     for turn in selected_turns:
         generator.add_section("分析轮次", f"轮次 ID: {turn['id']}\n数据版本: {turn.get('dataset_version_id') or '未记录'}")
@@ -136,7 +163,6 @@ async def create_report(
             generator.add_section("Agent 综合结论", turn["final_text"])
         for execution in executions_by_turn.get(turn["id"], []):
             version_id = source_version(execution, turn.get("dataset_version_id"))
-            version = version_ids[version_id]
             result = execution.get("result") or {}
             lines = [
                 f"数据版本: {version_id or '未记录'}",
@@ -150,8 +176,8 @@ async def create_report(
             algorithm=result.get("algorithm_execution") or {}
             if algorithm:lines.append("算法与版本: "+json.dumps(algorithm,ensure_ascii=False))
             lines.append("执行证据: "+str(execution.get("id","")))
-            if version:
-                lines.append("来源/许可/缺口: "+json.dumps(version.get("import_report") or {},ensure_ascii=False))
+            if version_id in licenses:
+                lines.append("来源及许可（详见本版本数据范围）: " + licenses[version_id])
             if result.get("summary"):
                 lines.append(f"摘要: {result['summary']}")
             if result.get("methodology"):
@@ -167,17 +193,7 @@ async def create_report(
                 "\n".join(lines),
                 _structured_preview(result),
             )
-    html = generator.generate_html(req.title)
-    report_id = await repo.save_report(
-        req.title, html, req.session_id, req.turn_id,
-    )
-    return {
-        "report": {
-            "id": report_id, "session_id": req.session_id,
-            "turn_id": req.turn_id, "title": req.title, "format": "html",
-            "download_url": f"/api/reports/{report_id}",
-        }
-    }
+    return generator.generate_html(req.title)
 
 
 @router.get("/reports")

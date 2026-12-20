@@ -37,20 +37,23 @@ def compute_competitor_evolution(df, top_n_applicants: int = 10) -> dict:
     applicant_counts = {}
     ipc_yearly = {}  # applicant → {year → {ipc_section → count}}
 
-    for _, row in df.iterrows():
-        year = row.get('year')
-        if year is None or (isinstance(year, float) and math.isnan(year)):
-            continue
+    valid = df.loc[df["year"].notna()].reindex(columns=["year", "applicants", "ipc"], fill_value="")
+    for names in valid["applicants"]:
+        for name in str(names).split(";"):
+            app = name.strip()
+            if app:
+                applicant_counts[app] = applicant_counts.get(app, 0) + 1
+    # Select top applicants
+    top_apps = sorted(applicant_counts.items(), key=lambda x: -x[1])[:top_n_applicants]
+    top_app_names = [a for a, _ in top_apps]
+    selected = set(top_app_names)
+    for year, names, ipc in valid.itertuples(index=False, name=None):
         year = int(year)
-        apps = str(row.get('applicants', '')).split(';')
-        ipc_str = str(row.get('ipc', ''))
-
-        for app in apps:
-            app = app.strip()
-            if not app:
+        ipc_str = str(ipc)
+        for name in str(names).split(";"):
+            app = name.strip()
+            if app not in selected:
                 continue
-            applicant_counts[app] = applicant_counts.get(app, 0) + 1
-
             if app not in ipc_yearly:
                 ipc_yearly[app] = {}
             if year not in ipc_yearly[app]:
@@ -64,9 +67,7 @@ def compute_competitor_evolution(df, top_n_applicants: int = 10) -> dict:
                 if len(section) == 4 and section[0].isalpha():
                     ipc_yearly[app][year][section] = ipc_yearly[app][year].get(section, 0) + 1
 
-    # Select top applicants
-    top_apps = sorted(applicant_counts.items(), key=lambda x: -x[1])[:top_n_applicants]
-    top_app_names = [a for a, _ in top_apps]
+
 
     evolution = []
     all_sections = set()

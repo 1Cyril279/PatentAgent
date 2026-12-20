@@ -321,6 +321,7 @@ export interface FollowupSuggestion {
 
 export interface SessionSummary {
   id: string;
+  bound_dataset_id?: string | null;
   name: string;
   dataset_fingerprint: string;
   dataset_version_id: string;
@@ -354,6 +355,7 @@ export interface StoredExecution {
 }
 
 export interface SessionDetail {
+  before_id?: number | null;
   session: SessionSummary;
   messages: StoredMessage[];
   turns: Record<string, unknown>[];

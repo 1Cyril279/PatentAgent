@@ -21,6 +21,23 @@ import re
 
 # ═══════════════════ Phase 1-3: 基础引证分析 ═══════════════════
 
+def check_graph_budget(store, memory_mb):
+    """Account for NetworkX nodes, alias lookup, edge attributes and analysis copies."""
+    from tools.runtime import ResourceLimitError, checkpoint
+    estimated = 6500 * store.record_count
+    limit = memory_mb * 2**20
+    for batch in store.iter_batches(["backward_citations", "cited_refs", "family_members", "publication_numbers"]):
+        checkpoint()
+        for col in ["backward_citations" if "backward_citations" in batch else "cited_refs",
+                    "family_members", "publication_numbers"]:
+            if col in batch:
+                estimated += (1800 if col in ("backward_citations", "cited_refs") else 180) * sum(
+                    len(store._split_values(value)) for value in batch[col]
+                )
+        if estimated > limit:
+            raise ResourceLimitError(f"完整关系图预估超过 {memory_mb} MiB，请按年度或领域缩小范围")
+
+
 def build_citation_graph(patents: list,
                          collapse_families: bool = True) -> 'nx.DiGraph':
     """从专利引证关系构建有向图。

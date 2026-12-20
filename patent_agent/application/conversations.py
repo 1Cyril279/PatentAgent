@@ -19,9 +19,12 @@ class ConversationService:
     async def list(self):
         return await self.repository.list_sessions()
 
-    async def get(self, session_id: str, dataset_fingerprint: str = ""):
+    async def get(self, session_id: str, dataset_fingerprint: str = "", *,
+                  message_limit: int | None = None, before_id: int | None = None):
         return normalize_session_detail(
-            await self.repository.get_session_detail(session_id)
+            await self.repository.get_session_detail(
+                session_id, message_limit=message_limit, before_id=before_id,
+            )
         )
 
     async def bind_dataset(

@@ -69,6 +69,35 @@ async def test_trend_review_shares_narrow_projection_and_counts_beyond_example_l
 
 
 @pytest.mark.asyncio
+async def test_gap_review_deduplicates_across_batches_and_orders_examples_globally():
+    class BatchedStore(PatentDataStore):
+        def iter_batches(self, columns):
+            assert columns and "description" not in columns
+            yield from super().iter_batches(columns, batch_size=2)
+
+        def get_columns(self, columns):
+            raise AssertionError("full projection")
+
+    frame = pd.DataFrame({
+        "patent_number": ["P7", "P5", "P1", "P2", "P3", "P1", "P4"],
+        "title": ["sorting near infrared", "NIR sorting", "sorting near infrared",
+                  "NIR sorting", "sorting", "missing", "near infrared"],
+        "abstract": [""] * 7,
+        "family_id": ["F1", "F2", "F1", "F4", "F3", "F8", "F3"],
+        "ipc": ["B07C"] * 7,
+    })
+    result = await tool_registry.get_tool("search_gap_counterevidence").execute(
+        BatchedStore(frame), technology="near infrared", effect="sorting",
+        ipc_prefixes=["B07"], example_limit=1,
+    )
+    assert result.reviewed_records == result.unique_hits == 6
+    assert result.known_families == 4 and result.single_axis_leads == 2
+    assert [row["hits"] for row in result.data] == [2, 4, 6]
+    assert [row["candidates"][0]["publication"] for row in result.data] == ["P1", "P2", "P3"]
+    assert all(row["truncated"] for row in result.data)
+
+
+@pytest.mark.asyncio
 async def test_gap_labels_snippets_class_leads_and_truncation():
     metrics=await evaluate()
     assert [(m["recovered"],m["false_positives"],m["additional_reviews"]) for m in metrics]==[(1,1,2),(4,1,3),(5,3,3)]

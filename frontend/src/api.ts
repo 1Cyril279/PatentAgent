@@ -89,7 +89,17 @@ export function loadData(inputDir: string, sourceFormat: SourceFormat = "auto"):
 }
 
 export function fetchDatasets(): Promise<{ datasets: DatasetRecord[]; trace_id?: string }> {
-  return request<{ datasets: DatasetRecord[]; trace_id?: string }>("/datasets");
+  return request<{ datasets: DatasetRecord[]; trace_id?: string }>("/datasets?compact=true");
+}
+
+export function importDirectory(inputDir: string, sourceFormat: SourceFormat) {
+  return request<{ import_id: string; dataset_id: string; status: "queued" }>("/datasets/directory-imports", {
+    method: "POST", body: JSON.stringify({ input_dir: inputDir, source_format: sourceFormat }),
+  });
+}
+
+export function cancelImport(id: string) {
+  return request<{ status: "cancelling" }>(`/imports/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 }
 
 export async function uploadDataset(
@@ -237,6 +247,11 @@ export function fetchSession(id: string): Promise<SessionDetail> {
   return request<SessionDetail>(`/sessions/${id}`);
 }
 
+export function fetchSessionPage(id: string, beforeId?: number): Promise<SessionDetail> {
+  const cursor = beforeId === undefined ? "" : `&before_id=${beforeId}`;
+  return request<SessionDetail>(`/sessions/${encodeURIComponent(id)}?message_limit=30${cursor}`);
+}
+
 export function renameSession(id: string, name: string): Promise<SessionSummary> {
   return request<SessionSummary>(`/sessions/${id}`, {
     method: "PATCH", body: JSON.stringify({ name }),
@@ -323,10 +338,27 @@ export function streamChat(
   responseMode: "detailed" | "concise",
   onEvent: (event: SSEEvent) => void,
   onDone: () => void,
-  onError: (err: Error) => void,
+  onError: (err: Error, afterEventId: number) => void,
   replyToTurnId?: string,
 ): AbortController {
   const controller = new AbortController();
+  let lastEventId = 0;
+  let pending: Extract<SSEEvent, { type: "text" }> | undefined;
+  let pendingId = 0;
+  let frame: number | undefined;
+  let timer: number | undefined;
+
+  function flush() {
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    if (timer !== undefined) window.clearTimeout(timer);
+    frame = timer = undefined;
+    if (!pending) return;
+    const event = pending;
+    pending = undefined;
+    onEvent(event);
+    lastEventId = pendingId || lastEventId;
+  }
+  controller.signal.addEventListener("abort", flush, { once: true });
 
   (async () => {
     try {
@@ -348,15 +380,34 @@ export function streamChat(
       let buffer = "";
       let sawDone = false;
 
-      const emit = (raw: string) => {
+      const emit = (block: string) => {
+        if (controller.signal.aborted) return;
+        const lines = block.split("\n");
+        const data = lines.find(line => line.startsWith("data: "));
+        if (!data) return;
+        const id = Number(lines.find(line => line.startsWith("id: "))?.slice(4) || 0);
+        if (id && id <= Math.max(lastEventId, pendingId)) return;
         let event: SSEEvent;
         try {
-          event = JSON.parse(raw) as SSEEvent;
+          event = JSON.parse(data.slice(6)) as SSEEvent;
         } catch {
           throw new Error(CLIENT_ERROR_CODES.invalidSse);
         }
+        if (event.type === "text") {
+          if (pending && pending.turn_id !== event.turn_id) flush();
+          pending = pending ? { ...pending, content: pending.content + event.content } : event;
+          pendingId = id;
+          if (pending.content.length >= 32768) flush();
+          else if (timer === undefined) {
+            frame = window.requestAnimationFrame?.(flush);
+            timer = window.setTimeout(flush, 80);
+          }
+          return;
+        }
+        flush();
         if (event.type === "done") sawDone = true;
         onEvent(event);
+        lastEventId = id || lastEventId;
       };
 
       while (true) {
@@ -366,26 +417,22 @@ export function streamChat(
         const lines = buffer.split("\n\n");
         buffer = lines.pop() || "";
 
-        for (const line of lines) {
-          const dataLine = line.split("\n").find(part => part.startsWith("data: "));
-          if (dataLine) {
-            emit(dataLine.slice(6));
-          }
-        }
+        for (const line of lines) emit(line);
       }
 
       // Process remaining buffer
-      const dataLine = buffer.trim().split("\n").find(part => part.startsWith("data: "));
-      if (dataLine) {
-        emit(dataLine.slice(6));
-      }
+      if (buffer.trim()) emit(buffer.trim());
+      flush();
 
       if (!sawDone) throw new Error(CLIENT_ERROR_CODES.incompleteSse);
       onDone();
     } catch (err) {
+      flush();
       if ((err as Error).name !== "AbortError") {
-        onError(err instanceof Error ? err : new Error(String(err)));
+        onError(err instanceof Error ? err : new Error(String(err)), lastEventId);
       }
+    } finally {
+      controller.signal.removeEventListener("abort", flush);
     }
   })();
 
@@ -412,6 +459,12 @@ export function createReport(
 
 export function fetchReports(): Promise<{ reports: ReportSummary[] }> {
   return request<{ reports: ReportSummary[] }>("/reports");
+}
+
+export interface ReportTurn { id: string; created_at: string; question: string }
+
+export function fetchReportTurns(id: string) {
+  return request<{ turns: ReportTurn[] }>(`/sessions/${encodeURIComponent(id)}/report-turns`);
 }
 
 export function reportUrl(id: string): string {

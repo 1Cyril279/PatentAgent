@@ -179,6 +179,8 @@ def _review_fields(row):
         column = f"localized_{field}s_json"
         values = getattr(row, column, None)
         if isinstance(values, str):
+            if values in {"", "[]", "null"}:
+                continue
             try:
                 values = json.loads(values)
             except ValueError:
@@ -211,6 +213,8 @@ def _hits(patterns, fields):
 
 
 def _text(value):
+    if isinstance(value, str):
+        return value
     if value is None or not isinstance(value, (list, tuple, dict)) and pd.isna(value):
         return ""
     return str(value)
@@ -220,6 +224,31 @@ def _codes(value):
     if isinstance(value, (list,tuple)):
         return [str(code).strip() for code in value if code]
     return [word.strip() for word in re.split(r"[;,|]", _text(value)) if word.strip()]
+
+
+def _review_documents(storage):
+    """Keep the first record for each publication, even across row groups."""
+    columns = ["patent_number", "family_id", "title", "abstract", "localized_titles_json",
+               "localized_abstracts_json", "ipc", "cpc_codes"]
+    seen = set()
+    for frame in storage.iter_batches(columns):
+        checkpoint()
+        for row in frame.itertuples(index=False):
+            if row.patent_number not in seen:
+                seen.add(row.patent_number)
+                yield row
+
+
+def _match_level(patterns, fields):
+    # Original is first. Only the few retained examples need every match and snippet.
+    for _, origin, pattern in patterns:
+        if any(pattern.search(text) for text, _ in fields.values()):
+            return 2 if origin == "original" else 1
+    return 0
+
+
+def _candidate_rank(item):
+    return not item["new"], item["publication"]
 
 
 class GapReview(Tool):
@@ -238,28 +267,35 @@ class GapReview(Tool):
         patterns = [_patterns(axis) for axis in axes]
         prefixes = {field:[term.replace(" ","").upper() for term in _terms(values or [])]
                     for field,values in (("ipc", ipc_prefixes), ("cpc_codes", cpc_prefixes))}
+        active = {field: tuple(values) for field, values in prefixes.items() if values}
         rounds = [dict(stage=stage, hits=0, new=0, overlap=0, missing_family=0, candidates=[])
                   for stage in ("original","expanded","classification")]
         families = [set() for _ in rounds]
         total_missing = unique_hits = missing_title = missing_abstract = single_axis_leads = 0
-        frame = storage.get_columns(["patent_number","family_id","title","abstract","localized_titles_json","localized_abstracts_json","ipc","cpc_codes"])
-        frame = frame.sort_values("patent_number",kind="stable").drop_duplicates("patent_number")
-        for row in frame.itertuples(index=False):
+        reviewed = 0
+        for row in _review_documents(storage):
+            reviewed += 1
             fields = _review_fields(row)
             missing_title += not any(key == "title" or key.startswith("localized_titles_json[") for key in fields)
             missing_abstract += not any(key == "abstract" or key.startswith("localized_abstracts_json[") for key in fields)
-            left, right = [_hits(axis, fields) for axis in patterns]
+            left_level = _match_level(patterns[0], fields)
+            if not left_level and not active:
+                continue
+            right_level = _match_level(patterns[1], fields)
+            if not (left_level or right_level):
+                continue
             matched_codes = [{"scheme":"IPC" if field=="ipc" else "CPC", "code":code}
-                             for field, prefix in prefixes.items() for code in _codes(getattr(row,field,""))
-                             if prefix and code.replace(" ","").upper().startswith(tuple(prefix))]
-            match = [any(h["origin"]=="original" for h in left) and any(h["origin"]=="original" for h in right),
-                     bool(left and right), bool(matched_codes and (left or right))]
+                             for field, prefix in active.items() for code in _codes(getattr(row,field,""))
+                             if code.replace(" ","").upper().startswith(prefix)]
+            match = [left_level == right_level == 2, bool(left_level and right_level), bool(matched_codes)]
             if not any(match):
                 continue
             unique_hits += 1
-            single_axis_leads += bool(match[2] and not (left and right))
+            single_axis_leads += match[2] and not match[1]
             family = _text(getattr(row,"family_id","")).strip()
             total_missing += not family
+            number = _text(row.patent_number)
+            details = None
             for index, hit in enumerate(match):
                 if not hit:
                     continue
@@ -271,27 +307,30 @@ class GapReview(Tool):
                 result["missing_family"] += not family
                 if family:
                     families[index].add(family)
-                if not overlap and len(result["candidates"]) == example_limit:
-                    # Prefer incremental evidence when alphabetical overlaps fill the display.
-                    if not result["candidates"][-1]["new"]:
-                        result["candidates"].pop()
-                if len(result["candidates"]) < example_limit:
-                    result["candidates"].append(dict(publication=_text(row.patent_number), family=family,
-                        technology_hits=left[:1] if index==0 else left, effect_hits=right[:1] if index==0 else right,
-                        classifications=matched_codes if index==2 else [], level="text_both" if left and right else "single_axis_lead",
-                        new=not overlap))
-                    result["candidates"].sort(key=lambda item: not item["new"])
+                candidates = result["candidates"]
+                if len(candidates) == example_limit:
+                    if (overlap, number) >= _candidate_rank(candidates[-1]):
+                        continue
+                    candidates.pop()
+                if details is None:
+                    details = [_hits(axis, fields) for axis in patterns]
+                left, right = details
+                candidates.append(dict(publication=number, family=family,
+                    technology_hits=left[:1] if index==0 else left, effect_hits=right[:1] if index==0 else right,
+                    classifications=matched_codes if index==2 else [], level="text_both" if left and right else "single_axis_lead",
+                    new=not overlap))
+                candidates.sort(key=_candidate_rank)
         prior = set()
         for result, group in zip(rounds, families):
             result.update(known_families=len(group), new_families=len(group-prior),
                           truncated=result["hits"]>len(result["candidates"]))
             prior.update(group)
         return GenericAnalysisResult(result_type="gap_counterevidence", data=rounds,
-            technology_terms=axes[0], effect_terms=axes[1], class_prefixes=prefixes, reviewed_records=len(frame),
+            technology_terms=axes[0], effect_terms=axes[1], class_prefixes=prefixes, reviewed_records=reviewed,
             unique_hits=unique_hits, known_families=len(prior), missing_family=total_missing,
             missing_title=missing_title, missing_abstract=missing_abstract, has_expansions=any(len(axis)>1 for axis in axes),
             single_axis_leads=single_axis_leads,
-            summary=(f"当前范围共 {len(frame)} 件，原词双轴命中 {rounds[0]['hits']} 件，同义及双语扩展新增 "
+            summary=(f"当前范围共 {reviewed} 件，原词双轴命中 {rounds[0]['hits']} 件，同义及双语扩展新增 "
                      f"{rounds[1]['new']} 件，分类线索再新增 {rounds[2]['new']} 件。去重后共 {unique_hits} 件待复核，"
                      f"其中 {single_axis_leads} 件仅有单侧文本与分类支持。"),
             warnings=["零命中受语料覆盖和检索式限制，不能据此判断市场空白、新颖性或自由实施。"])

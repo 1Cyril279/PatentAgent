@@ -22,12 +22,17 @@ def tree(z, base, prefix, skip=()):
 
 if sys.platform != "win32" or sys.prefix == sys.base_prefix or sys.maxsize < 2**32:
     sys.exit("Use a dedicated Windows x64 virtual environment")
-if not (ROOT / "frontend/dist/index.html").is_file():
-    sys.exit("Build frontend first")
+packages = Path(sys.prefix) / "Lib/site-packages"
 if "--reuse-runtime" not in sys.argv:
+    if (packages / "pytest").exists():
+        sys.exit("Use uv sync --frozen --extra mcp --no-dev --no-install-project")
     with zipfile.ZipFile(runtime, "w", zipfile.ZIP_DEFLATED, compresslevel=2) as z:
         tree(z, Path(sys.base_prefix), "python/", ("site-packages", "Scripts", "include", "libs"))
-        tree(z, Path(sys.prefix) / "Lib/site-packages", "python/Lib/site-packages/")
+        tree(z, packages, "python/Lib/site-packages/")
+if "--runtime-only" in sys.argv:
+    sys.exit(0)
+if not (ROOT / "frontend/dist/index.html").is_file():
+    sys.exit("Build frontend first")
 
 version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
 with zipfile.ZipFile(BUILD / "app.zip", "w", zipfile.ZIP_DEFLATED) as z:
@@ -41,6 +46,12 @@ with zipfile.ZipFile(BUILD / "app.zip", "w", zipfile.ZIP_DEFLATED) as z:
     tree(z, ROOT / "frontend/dist", "frontend/dist/")
     z.write(ROOT / "windows/desktop.py", "desktop.py")
     z.writestr("version.txt", version)
+    required = {
+        "server.py", "frontend/dist/index.html", "storage/columnar.py", "tools/runtime.py",
+        "engine/adapters/staging.py", "retrieval/sharded.py",
+    }
+    if missing := required.difference(z.namelist()):
+        sys.exit(f"Missing runtime modules or assets: {sorted(missing)}")
 
 out = ROOT / "dist" / f"PatentAgent-V{version}-win-x64.exe"
 out.parent.mkdir(exist_ok=True)

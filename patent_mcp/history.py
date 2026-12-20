@@ -37,14 +37,49 @@ RETAIN = 100
 MAX_CHARS = 64_000
 
 
+def _is_private_directory(root):
+    info = root.lstat()
+    if root.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:  # reparse point
+        return False
+    if os.name != "nt":
+        return not info.st_mode & 0o077 and info.st_uid == os.getuid()
+
+    # Windows stat() exposes read-only flags, not access permissions. Verify
+    # the ACL created by mkdir(0700), including the OWNER RIGHTS entry.
+    import win32api
+    import win32con
+    import win32security as security
+
+    with closing(security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)) as token:
+        user = security.GetTokenInformation(token, security.TokenUser)[0]
+    descriptor = security.GetNamedSecurityInfo(
+        str(root), security.SE_FILE_OBJECT,
+        security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION,
+    )
+    acl = descriptor.GetSecurityDescriptorDacl()
+    if descriptor.GetSecurityDescriptorOwner() != user or acl is None:
+        return False
+    allowed = (
+        user, security.CreateWellKnownSid(security.WinLocalSystemSid, None),
+        security.CreateWellKnownSid(security.WinBuiltinAdministratorsSid, None),
+        security.ConvertStringSidToSid("S-1-3-4"),
+    )
+    for i in range(acl.GetAceCount()):
+        ace = acl.GetAce(i)
+        if ace[0][0] == security.ACCESS_DENIED_ACE_TYPE:
+            continue
+        if ace[0][0] != security.ACCESS_ALLOWED_ACE_TYPE or ace[2] not in allowed:
+            return False
+    return True
+
+
 def open_history(input_dir, directory=""):
     if not directory:
         db = sqlite3.connect(":memory:")
     else:
         root = Path(directory).expanduser()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = root.lstat()
-        if root.is_symlink() or info.st_mode & 0o077 or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+        if not _is_private_directory(root):
             raise PermissionError("MCP_HISTORY_DIR must be a private directory (0700)")
         source = sha256(str(Path(input_dir).resolve()).encode()).hexdigest()
         path = root / (source + ".sqlite3")
@@ -58,13 +93,13 @@ def open_history(input_dir, directory=""):
     return db
 
 
-def save_record(db, name, params, snapshot, text, limits, summary):
+def save_record(db, name, params, text, limits, summary, *, version_id, content_hash):
     record_id = uuid.uuid4().hex
     created = datetime.now(timezone.utc).isoformat()
     truncated = '"_truncated": true' in text or len(text) > MAX_CHARS
     body = json.dumps({
         "record_id": record_id, "created": created, "tool": name, "parameters": params,
-        "version_id": snapshot.version_id, "content_hash": snapshot.content_hash,
+        "version_id": version_id, "content_hash": content_hash,
         "summary": summary[:2000], "limitations": limits, "truncated": truncated,
         "result": json.loads(text) if len(text) <= MAX_CHARS else text[:MAX_CHARS],
     }, ensure_ascii=False, default=str)

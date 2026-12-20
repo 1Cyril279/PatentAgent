@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from functools import lru_cache
+from itertools import combinations
+from tools.runtime import ResourceLimitError, checkpoint
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -42,11 +45,28 @@ def _office(value: Any) -> str:
     return match.group(1).upper() if match else "UNKNOWN"
 
 
+def _rows(storage, columns):
+    for batch in storage.iter_batches(columns):
+        checkpoint()
+        names = list(batch)
+        for values in batch.itertuples(index=False, name=None):
+            yield dict(zip(names, values))
+
+
+@lru_cache(maxsize=16384)
+def _resolved(raw, role):
+    return tuple((item.entity_id, item.canonical_name, item.original_name)
+                 for item in resolve_semicolon_names(raw, role))
+
+
 def _party_names(row: pd.Series, entity_type: str) -> list[tuple[str, str, str]]:
     """Return entity_id, canonical name and raw alias without inventing party roles."""
     if entity_type in {"applicant", "inventor"}:
         raw_field = "applicants" if entity_type == "applicant" else "inventors"
-        resolved = resolve_semicolon_names(row.get(raw_field, ""), entity_type)
+        raw = row.get(raw_field, "")
+        if isinstance(raw, str):
+            return list(_resolved(raw, entity_type))
+        resolved = resolve_semicolon_names(raw, entity_type)
         return [(item.entity_id, item.canonical_name, item.original_name) for item in resolved]
     json_field = {
         "assignee": "assignee_parties_json",
@@ -92,7 +112,9 @@ class EntityPortfolioTool(Tool):
         }.get(metric)
         if metric_field and storage.field_coverage(metric_field) == 0:
             raise ValueError(f"指标 {metric} 需要来源字段 {metric_field}")
-        df = storage.get_all()
+        columns = ["patent_number", "publication_date", "date", "ipc", "family_id", "grant_date",
+                   "forward_citations", {"applicant": "applicants", "inventor": "inventors",
+                   "assignee": "assignee_parties_json", "owner": "current_rights_holder_parties_json"}[entity_type]]
         parent_map = {}
         for mapping in reviewed_parent_map or []:
             if not isinstance(mapping, dict) or mapping.get("reviewed") is not True:
@@ -105,7 +127,7 @@ class EntityPortfolioTool(Tool):
                 parent_map[child.casefold()] = parent_name
         rows: dict[str, dict] = {}
         unresolved = 0
-        for _, record in df.iterrows():
+        for record in _rows(storage, columns):
             parties = _party_names(record, entity_type)
             if not parties:
                 unresolved += 1
@@ -170,7 +192,7 @@ class EntityPortfolioTool(Tool):
                 "reviewed_parent_mapping_count": len(parent_map),
                 "entity_resolution_version": "deterministic-v1",
                 "unresolved_record_count": unresolved, "low_confidence_mapping_count": 0,
-                "analyzed_record_count": len(df),
+                "analyzed_record_count": storage.record_count,
             },
         )
 
@@ -200,6 +222,32 @@ def _dimension_values(row: pd.Series, dimension: str) -> list[str]:
     return [_office(row.get("patent_number"))]
 
 
+def _bootstrap(df, dimension, repetitions, seed):
+    """Reproduce the integer draws without re-parsing a frame on each draw."""
+    from scipy.sparse import csr_matrix
+    from array import array
+    ids = {}
+    offsets = array("i", [0])
+    indices = array("i")
+    fractions = array("d")
+    for row in df.itertuples(index=False):
+        values = _dimension_values(row._asdict(), dimension)
+        for value in values:
+            indices.append(ids.setdefault(value, len(ids)))
+            fractions.append(1 / len(values))
+        offsets.append(len(indices))
+    weights = csr_matrix((fractions, indices, offsets), shape=(len(df), len(ids)))
+    rng = np.random.default_rng(seed)
+    samples = []
+    for _ in range(repetitions):
+        checkpoint()
+        draws = rng.integers(0, len(df), len(df))
+        totals = np.bincount(draws, minlength=len(df)) @ weights
+        total = totals.sum()
+        samples.append(round(float(np.sum((totals / total) ** 2)), 6) if total else 0.0)
+    return [round(float(np.quantile(samples, q)), 6) for q in (.025, .975)]
+
+
 class ConcentrationTool(Tool):
     name = "analyze_concentration"
     description = "计算申请人、IPC 小类或主公开号首次公开局的 CRn、HHI、Gini 与 Shannon 有效主体数。"
@@ -215,8 +263,8 @@ class ConcentrationTool(Tool):
     @staticmethod
     def _weights(df: pd.DataFrame, dimension: str) -> Counter:
         counts: Counter = Counter()
-        for _, row in df.iterrows():
-            values = _dimension_values(row, dimension)
+        for row in df.itertuples(index=False):
+            values = _dimension_values(row._asdict(), dimension)
             if not values:
                 continue
             fractional = 1 / len(values)
@@ -225,7 +273,7 @@ class ConcentrationTool(Tool):
         return counts
 
     async def execute(self, storage, dimension="applicant", count_mode="publications", bootstrap_samples=200):
-        df = storage.get_all().copy()
+        df = storage.get_columns(["patent_number", "applicants", "ipc", "family_id", "year"])
         if count_mode == "families":
             keys = df.get("family_id", pd.Series("", index=df.index)).fillna("").astype(str)
             keys = keys.where(keys.str.strip().ne(""), df["patent_number"].astype(str))
@@ -237,29 +285,14 @@ class ConcentrationTool(Tool):
             metrics = _concentration_metrics(list(self._weights(group, dimension).values()))
             yearly_interval = None
             if bootstrap_samples and len(group) >= 2:
-                rng = np.random.default_rng(42 + int(year))
-                samples = []
-                for _ in range(bootstrap_samples):
-                    sampled = group.iloc[rng.integers(0, len(group), len(group))]
-                    samples.append(_concentration_metrics(
-                        list(self._weights(sampled, dimension).values())
-                    )["hhi"])
-                yearly_interval = [
-                    round(float(np.quantile(samples, .025)), 6),
-                    round(float(np.quantile(samples, .975)), 6),
-                ]
+                yearly_interval = _bootstrap(group, dimension, bootstrap_samples, 42 + int(year))
             yearly.append({
                 "year": int(year), "record_count": len(group), **metrics,
                 "hhi_bootstrap_95pct": yearly_interval,
             })
         interval = None
         if bootstrap_samples and len(df) >= 2:
-            rng = np.random.default_rng(42)
-            hhi = []
-            for _ in range(bootstrap_samples):
-                sampled = df.iloc[rng.integers(0, len(df), len(df))]
-                hhi.append(_concentration_metrics(list(self._weights(sampled, dimension).values()))["hhi"])
-            interval = [round(float(np.quantile(hhi, .025)), 6), round(float(np.quantile(hhi, .975)), 6)]
+            interval = _bootstrap(df, dimension, bootstrap_samples, 42)
         leaders = [{"entity": key, "fractional_count": round(value, 4)} for key, value in counts.most_common(20)]
         return GenericAnalysisResult(
             result_type="concentration", data=[{"scope": "overall", "record_count": len(df), **overall, "hhi_bootstrap_95pct": interval}],
@@ -294,10 +327,12 @@ class CitationNetworkTool(Tool):
         import networkx as nx
         from engine.citation import build_citation_graph, compute_technology_cycle_time, find_key_patents
         from tools.search_tool import _row_to_pseudo_patent
-        df = storage.get_all()
-        patents = [_row_to_pseudo_patent(row) for _, row in df.iterrows()]
+        columns = ["patent_number", "title", "publication_date", "date", "applicants", "ipc",
+                   "publication_numbers", "family_members", "cited_refs", "backward_citations"]
+        rows = list(_rows(storage, columns))
+        patents = [_row_to_pseudo_patent(row) for row in rows]
         graph = build_citation_graph(patents)
-        known = set(df["patent_number"].astype(str))
+        known = {p.patent_number for p in patents}
         internal_edges = [(u, v) for u, v in graph.edges() if u in known and v in known]
         external_edges = [(u, v) for u, v in graph.edges() if v not in known]
         audit = storage.audit()["internal_citation_network"]
@@ -310,19 +345,17 @@ class CitationNetworkTool(Tool):
         for source, refs in refs_by_patent.items():
             for ref in refs:
                 cited_by[ref].add(source)
-        for patents_for_ref in cited_by.values():
-            for left in sorted(patents_for_ref):
-                for right in sorted(patents_for_ref):
-                    if left < right:
-                        coupling[(left, right)] += 1
-        for source, refs in refs_by_patent.items():
-            refs = sorted(refs)
-            for i, left in enumerate(refs):
-                for right in refs[i + 1:]:
-                    co_citation[(left, right)] += 1
+        pairs = sum(math.comb(len(group), 2) for groups in (cited_by, refs_by_patent)
+                    for group in groups.values())
+        if pairs > 2_000_000:
+            raise ResourceLimitError(f"共引和耦合需处理 {pairs:,} 对，超过 200 万对预算，请缩小范围")
+        for groups, output in ((cited_by, coupling), (refs_by_patent, co_citation)):
+            for group in groups.values():
+                checkpoint()
+                output.update(combinations(sorted(group), 2))
         path_allowed = audit["edge_resolution_rate"] >= .2 and len(internal_edges) >= 2
         row_by_number = {}
-        for _, row in df.iterrows():
+        for row in rows:
             row_by_number[str(row.get("patent_number", ""))] = row
         self_citations = 0
         by_applicant, by_office, by_ipc = Counter(), Counter(), Counter()
@@ -370,7 +403,7 @@ class CitationNetworkTool(Tool):
                     "citing_ipc_subclasses": [{"value": k, "count": v} for k, v in by_ipc.most_common(top_n)],
                 },
                 "key_paths": key_paths,
-                "key_path_conclusions_enabled": bool(key_paths), "analyzed_record_count": len(df),
+                "key_path_conclusions_enabled": bool(key_paths), "analyzed_record_count": len(rows),
             },
             warnings=([] if path_allowed else ["开放网络门禁未通过；关键节点仅作内部描述，不输出关键路径或影响力结论。"]) + ([path_warning] if path_warning else []),
         )
@@ -385,9 +418,10 @@ class FamilyGeographyTool(Tool):
     methodology = "各地域口径分栏统计；PN 前缀只代表公开局，绝不代替市场覆盖或有效权利地域。"
 
     async def execute(self, storage, top_n=30):
-        df = storage.get_all()
+        columns = ["priority_numbers", "patent_number", "family_members", "designated_states",
+                   "legal_status", "jurisdiction"]
         priority, first, family, designated, active = Counter(), Counter(), Counter(), Counter(), Counter()
-        for _, row in df.iterrows():
+        for row in _rows(storage, columns):
             priority.update({_office(value) for value in _values(row.get("priority_numbers"))})
             first[_office(row.get("patent_number"))] += 1
             family.update({_office(value) for value in _values(row.get("family_members"))})
@@ -416,7 +450,7 @@ class FamilyGeographyTool(Tool):
                 "current_status_authoritative": current_status_authoritative,
                 "legal_status_as_of_coverage": storage.field_coverage("legal_status_as_of"),
                 "jurisdiction_coverage": storage.field_coverage("jurisdiction"),
-                "analyzed_record_count": len(df),
+                "analyzed_record_count": storage.record_count,
             },
             warnings=["主公开号首次公开局和同族公开局不代表出口意向、市场吸引力或当前有效权利地域。"] + ([] if current_status_authoritative else ["来源不具备权威当前法律状态能力，未输出当前有效权利地域。"]),
         )
@@ -483,7 +517,7 @@ class SearchStrategyAuditTool(Tool):
             key for key, relevant in labels.items()
             if relevant and key not in returned_union
         )
-        all_numbers = sorted(set(storage.get_all()["patent_number"].astype(str)) - returned_union)
+        all_numbers = sorted(set(storage.get_columns(["patent_number"])["patent_number"].astype(str)) - returned_union)
         rng = np.random.default_rng(42)
         if random_audit_sample_size and all_numbers:
             positions = rng.choice(
@@ -493,7 +527,9 @@ class SearchStrategyAuditTool(Tool):
             random_audit_candidates = sorted(all_numbers[int(index)] for index in positions)
         else:
             random_audit_candidates = []
-        frame = storage.get_all().set_index("patent_number", drop=False)
+        frame = storage.lookup_numbers(returned_union, [
+            "patent_number", "family_members", "backward_citations", "cited_refs"
+        ]).set_index("patent_number", drop=False)
         snowball = set()
         for patent_number in set().union(*all_sets):
             if patent_number in frame.index:
@@ -514,7 +550,7 @@ class SearchStrategyAuditTool(Tool):
                 ),
                 "labeled_relevant_not_returned": labeled_missed_relevant,
                 "random_nonreturned_audit_candidates": random_audit_candidates,
-                "expert_recall_benchmark_available": False, "analyzed_record_count": len(storage.get_all()),
+                "expert_recall_benchmark_available": False, "analyzed_record_count": storage.record_count,
             },
             warnings=["已知专利回查率不能表述为查全率；随机漏检审计仍需专家标签样本。"],
         )
@@ -543,7 +579,7 @@ class LegalStatusTool(Tool):
         return failures
 
     async def execute(self, storage, top_n=30):
-        df = storage.get_all()
+        df = storage.get_columns(["legal_status"])
         statuses = df["legal_status"].fillna("").astype(str).str.strip().replace("", "unknown").value_counts()
         events = Counter()
         upcoming_candidates = []
@@ -551,7 +587,7 @@ class LegalStatusTool(Tool):
         stale = 0
         now = datetime.now(timezone.utc)
         now_year = now.year
-        for _, row in df.iterrows():
+        for row in _rows(storage, ["patent_number", "legal_status_as_of", "jurisdiction", "legal_events_json"]):
             jurisdiction = str(row.get("jurisdiction", "") or "unknown").strip().upper()
             jurisdictions[jurisdiction] += 1
             as_of_year = _year(row.get("legal_status_as_of"))
@@ -658,11 +694,13 @@ class ClaimElementsTool(Tool):
 
     def _dataset_gate_failures(self, storage):
         failures = super()._dataset_gate_failures(storage)
-        df = storage.get_all()
+        if storage.disk_backed and "_claim_quality" in storage.__dict__:
+            return failures + storage._claim_quality
+        columns = ["kind_code", "patent_number", "claims_json"]
         version_recognized = 0
         structured_claims = 0
         claim_count = 0
-        for _, row in df.iterrows():
+        for row in _rows(storage, columns):
             kind = str(row.get("kind_code", "") or "").strip()
             publication = str(row.get("patent_number", "") or "").strip()
             if kind or re.search(r"[A-Z]\d?$", publication, flags=re.I):
@@ -680,18 +718,22 @@ class ClaimElementsTool(Tool):
                     and isinstance(claim.get("depends_on"), list)
                 ):
                     structured_claims += 1
-        total = max(len(df), 1)
+        total = max(storage.record_count, 1)
         if version_recognized / total < .8:
             failures.append("至少 80% 记录需要可识别的公开/授权版本")
         if claim_count == 0 or structured_claims / claim_count < .8:
             failures.append("至少 80% 权利要求需要编号、语言、独立性和依赖关系结构")
+        if storage.disk_backed:
+            storage._claim_quality = failures.copy()
         return failures
 
     async def execute(self, storage, patent_numbers=[], product_features=[]):
-        df = storage.get_all()
         wanted = {str(item) for item in (patent_numbers or [])}
-        if wanted:
-            df = df[df["patent_number"].astype(str).isin(wanted)]
+        columns = ["patent_number", "kind_code", "legal_status", "claims_json",
+                   "application_number", "publication_date"]
+        if (len(wanted) if wanted else storage.record_count) > 2000:
+            raise ResourceLimitError("权利要求逐条输出超过 2000 件，请指定公开号或缩小范围")
+        df = storage.lookup_numbers(wanted, columns) if wanted else storage.get_columns(columns)
         output = []
         for _, row in df.iterrows():
             claims = _claim_items(row.get("claims_json"))

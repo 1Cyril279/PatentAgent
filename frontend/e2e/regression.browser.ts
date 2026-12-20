@@ -20,7 +20,7 @@ test("history restores the session and its own draft, including after a failed s
   await expect(page).toHaveURL(first);
   await expect(draft).toHaveValue("A draft");
   await page.goForward();
-  await page.route("**/api/sessions/"+second.split("/").pop(),route=>route.fulfill({status:503,json:{detail:"offline"}}),{times:1});
+  await page.route("**/api/sessions/"+second.split("/").pop()+"?message_limit=*",route=>route.fulfill({status:503,json:{detail:"offline"}}),{times:1});
   await page.goForward();
   await nav("重新加载会话");
   await expect(page).toHaveURL(second);

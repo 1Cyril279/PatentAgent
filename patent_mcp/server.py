@@ -6,6 +6,7 @@ and HTTP transport (remote clients).
 """
 
 from contextlib import asynccontextmanager, closing
+import asyncio
 import json
 import hmac
 import ipaddress
@@ -23,7 +24,7 @@ from mcp.types import (
     PromptMessage,
 )
 
-from tools.base import tool_registry
+from tools.base import ResourceLimitError, tool_registry
 from patent_mcp.adapters import tool_to_mcp_tool, result_to_mcp_content, coerce_args
 from patent_mcp.data_loader import MCPDataStoreManager
 
@@ -107,19 +108,34 @@ def create_server(config, *, local_stdio=False):
 
         try:
             store = await store_manager.get_store()
+        except (ResourceLimitError, TimeoutError) as exc:
+            return error(str(exc) or "数据加载超时")
         except Exception as exc:
             logger.error("Failed to load data store: %s", type(exc).__name__)
             return error("Cannot load patent data. Check MCP_INPUT_DIR and the source format.")
 
         try:
+            snapshot = None
             if tool:
                 result = await tool.run(store, **params)
                 limits = tool.evidence_record.get("prohibited_claims", [])
             else:
-                result = await compare_patents(store, **params)
+                snapshot = await asyncio.to_thread(store.snapshot)
+                result = await compare_patents(store, snapshot=snapshot, **params)
                 limits = result.unsupported_conclusions
+            # Successful tool runs already bind provenance to the input snapshot.
+            # List-valued legacy tools need a single explicit read.
+            provenance = getattr(result, "provenance", None)
+            if provenance is not None:
+                version_id = provenance.dataset_version_id
+                content_hash = provenance.dataset_content_hash
+            else:
+                snapshot = snapshot or await asyncio.to_thread(store.snapshot)
+                version_id, content_hash = snapshot.version_id, snapshot.content_hash
         except PermissionError:
             return error("操作需要 Agent 单独审批，MCP 不能授权写入。")
+        except (ResourceLimitError, TimeoutError) as exc:
+            return error(str(exc) or f"工具 {name} 执行超时")
         except ValueError as exc:
             # The tool's quality gates explain why a valid call cannot run.
             return error(f"{name}: {str(exc)[:400]}")
@@ -127,7 +143,7 @@ def create_server(config, *, local_stdio=False):
             logger.error("Tool %s failed: %s", name, type(exc).__name__)
             return error(f"{name}: 执行失败，请核对数据覆盖率和参数。")
 
-        content = result_to_mcp_content(result, config.max_items_in_result)
+        content = await asyncio.to_thread(result_to_mcp_content, result, config.max_items_in_result)
         effective = {
             key: spec["default"] for key, spec in definitions[name].inputSchema["properties"].items()
             if "default" in spec
@@ -137,7 +153,8 @@ def create_server(config, *, local_stdio=False):
             f"返回 {len(result)} 件文献详情" if isinstance(result, list) else "详见结构化结果"
         )
         content.append(save_record(
-            records, name, effective, store.snapshot(), content[0].text, limits, summary,
+            records, name, effective, content[0].text, limits, summary,
+            version_id=version_id, content_hash=content_hash,
         ))
         return content
 
