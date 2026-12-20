@@ -5,6 +5,7 @@ search() 默认 where={"is_deleted": False} 保证 Top-K 语义不被软删除�
 """
 
 import os
+from heapq import nsmallest
 import logging
 import json
 from pathlib import Path
@@ -57,6 +58,31 @@ def _metadata_matches(metadata: dict, filters: dict | None) -> bool:
             else:
                 raise ValueError(f"Unsupported vector metadata operator: {operator}")
     return True
+
+
+def _compile_filters(filters):
+    """Prepare membership once, leaving the caller's Chroma filters untouched."""
+    if not filters:
+        return None
+    return {
+        key: {**condition, "$in": frozenset(condition["$in"])}
+        if isinstance(condition, dict) and "$in" in condition else condition
+        for key, condition in filters.items()
+    }
+
+
+def summary_from_metadata(number, meta, score):
+    ipc_codes = _string_list(meta.get("ipc_codes", ""))
+    ipc_sec = meta.get("ipc_section", "")
+    return PatentSummary(
+        patent_number=number,
+        title=meta.get("title", "")[:200],
+        abstract=meta.get("abstract", "")[:500],
+        applicants=_string_list(meta.get("applicants", ""))[:5],
+        year=meta.get("year"),
+        ipc_sections=ipc_codes or ([ipc_sec] if ipc_sec else []),
+        relevance_score=round(float(score), 4),
+    )
 
 
 def _chroma_where(filters: dict | None) -> dict:
@@ -329,7 +355,8 @@ class InMemoryVectorStore:
             self._vectors = self._embedder.embed(self._documents)
         return len(self._ids)
 
-    def _build_metadata(self, patent: FullPatent) -> dict:
+    @staticmethod
+    def _build_metadata(patent: FullPatent) -> dict:
         ipc_codes = _string_list(getattr(patent, "ipc_codes", []))
         applicants = _string_list(getattr(patent, "applicants", []))
         ipc_section = ""
@@ -371,28 +398,15 @@ class InMemoryVectorStore:
             scores = np.dot(self._vectors, q_vec) / denom
 
         # Apply structured scope before sorting/truncating Top-K.
-        valid_idx = [
-            i for i, m in enumerate(self._metadatas)
-            if not m.get("is_deleted", False) and _metadata_matches(m, filters)
-        ]
-        valid_scores = [(i, scores[i]) for i in valid_idx]
-        valid_scores.sort(key=lambda item: (-float(item[1]), self._ids[item[0]]))
+        compiled = _compile_filters(filters)
+        best = nsmallest(top_k, (
+            (-float(scores[i]), self._ids[i], i)
+            for i, m in enumerate(self._metadatas)
+            if not m.get("is_deleted", False) and _metadata_matches(m, compiled)
+        ))
 
-        summaries = []
-        for idx, score in valid_scores[:top_k]:
-            meta = self._metadatas[idx]
-            ipc_codes = _string_list(meta.get("ipc_codes", ""))
-            ipc_sec = meta.get("ipc_section", "")
-            summaries.append(PatentSummary(
-                patent_number=self._ids[idx],
-                title=meta.get("title", "")[:200],
-                abstract=meta.get("abstract", "")[:500],
-                applicants=_string_list(meta.get("applicants", ""))[:5],
-                year=meta.get("year"),
-                ipc_sections=ipc_codes or ([ipc_sec] if ipc_sec else []),
-                relevance_score=round(float(score), 4),
-            ))
-        return summaries
+        return [summary_from_metadata(number, self._metadatas[i], -score)
+                for score, number, i in best]
 
     def search_similar(self, patent_id, top_k=10) -> list[PatentSummary]:
         if patent_id not in self._ids:
@@ -406,29 +420,18 @@ class InMemoryVectorStore:
             scores = np.dot(self._vectors, q_vec) / (
                 np.linalg.norm(self._vectors, axis=1) * np.linalg.norm(q_vec) + 1e-8
             )
-        scored = [(i, float(scores[i])) for i in range(len(self._ids))
-                  if i != idx and not self._metadatas[i].get("is_deleted", False)]
-        scored.sort(key=lambda item: (-float(item[1]), self._ids[item[0]]))
+        best = nsmallest(top_k, (
+            (-float(scores[i]), self._ids[i], i) for i in range(len(self._ids))
+            if i != idx and not self._metadatas[i].get("is_deleted", False)
+        ))
 
-        summaries = []
-        for i, score in scored[:top_k]:
-            meta = self._metadatas[i]
-            ipc_codes = _string_list(meta.get("ipc_codes", ""))
-            ipc_sec = meta.get("ipc_section", "")
-            summaries.append(PatentSummary(
-                patent_number=self._ids[i],
-                title=meta.get("title", "")[:200],
-                abstract=meta.get("abstract", "")[:500],
-                applicants=_string_list(meta.get("applicants", ""))[:5],
-                year=meta.get("year"),
-                ipc_sections=ipc_codes or ([ipc_sec] if ipc_sec else []),
-                relevance_score=round(score, 4),
-            ))
-        return summaries
+        return [summary_from_metadata(number, self._metadatas[i], -score)
+                for score, number, i in best]
 
     def mark_deleted(self, patent_numbers: list[str]):
+        selected = set(patent_numbers)
         for m in self._metadatas:
-            if m["patent_number"] in patent_numbers:
+            if m["patent_number"] in selected:
                 m["is_deleted"] = True
 
     def add_patents(self, patents: list[FullPatent]) -> int:
@@ -495,7 +498,7 @@ class InMemoryVectorStore:
         ids = [str(item) for item in payload.get("ids", [])]
         metadatas = list(payload.get("metadatas", []))
         documents = [str(item) for item in payload.get("documents", [])]
-        if len(ids) != len(metadatas) or len(ids) != len(documents) or len(ids) != len(vectors):
+        if len(ids) != len(metadatas) or len(ids) != len(documents) or len(ids) != vectors.shape[0]:
             return False
         self._ids, self._metadatas, self._documents, self._vectors = (
             ids, metadatas, documents, vectors,

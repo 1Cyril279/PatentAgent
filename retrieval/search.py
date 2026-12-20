@@ -34,11 +34,6 @@ class PatentSearcher:
 
     def build_from_patents(self, patents: list) -> int:
         """从 FullPatent 列表构建索引"""
-        texts = []
-        for p in patents:
-            title = getattr(p, 'title', '') or ''
-            abstract = getattr(p, 'abstract', '') or ''
-            texts.append(f"{title}\n{abstract}")
         return self.vector_store.build_index(patents)
 
     def hybrid_search(self,
@@ -68,6 +63,7 @@ class PatentSearcher:
                 year_end=year_range[1] if year_range else None,
                 ipc_filter=ipc_filter,
                 applicant_filter=applicant_filter,
+                **({"columns": ["patent_number"]} if getattr(self._patent_store, "disk_backed", False) else {}),
             )
             if scoped.empty or "patent_number" not in scoped.columns:
                 return []

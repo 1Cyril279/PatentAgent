@@ -7,6 +7,7 @@ from mcp.types import Tool
 from models.analysis_results import GenericAnalysisResult
 from tools.advanced_tools import _claim_items
 from tools.base import tool_registry
+from tools.runtime import ResourceLimitError, run_cpu
 
 
 COMPARE = Tool(
@@ -65,10 +66,10 @@ def _terms(text):
     return re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", text.casefold())
 
 
-async def compare_patents(store, patent_numbers, features=()):
-    frame = store.get_all()
+async def compare_patents(store, patent_numbers, features=(), *, snapshot=None):
+    frame = await run_cpu(store.lookup_numbers, patent_numbers) if hasattr(store, "lookup_numbers") else store.get_all()
     claim_tool = tool_registry.get_tool("analyze_claim_elements")
-    gate = claim_tool.availability(store)
+    gate = await run_cpu(claim_tool.availability, store)
     documents, qualified = [], []
     for number in patent_numbers:
         doc = {"patent_number": number, "status": "not_found"}
@@ -102,8 +103,10 @@ async def compare_patents(store, patent_numbers, features=()):
         try:
             result = await claim_tool.run(store, patent_numbers=qualified, product_features=list(features))
             by_number = {item["patent_number"]: item["claims"] for item in result.data}
-        except (ValueError, TypeError, TimeoutError):
-            gate["reason"] = "权利要求解析或资源检查未通过，保留基础比较"
+        except ResourceLimitError:
+            raise
+        except (ValueError, TypeError):
+            gate["reason"] = "权利要求解析未通过，保留基础比较"
             by_number = {}
             qualified = []
         for doc in documents:
@@ -124,12 +127,14 @@ async def compare_patents(store, patent_numbers, features=()):
             "claim_elements": _difference(elements(a), elements(b)),
         })
 
+    if snapshot is None:
+        snapshot = await run_cpu(store.snapshot)
     return GenericAnalysisResult(
         result_type="patent_comparison", data=documents, pairs=pairs,
         summary=f"命中 {sum(d['status'] == 'found' for d in documents)}/{len(documents)} 件，结构化权利要求可用 {len(qualified)} 件。",
         methodology="按完整公开号定位。摘要按英文数字词与汉字单字比较，权利要求按要素原文字面比较。",
         evidence_level="source_fields_and_literal_draft",
-        result_metadata={"dataset_version_id": store.snapshot().version_id, "claim_gate": gate["reason"]},
+        result_metadata={"dataset_version_id": snapshot.version_id, "claim_gate": gate["reason"]},
         warnings=["缺失层不参与该项比较。词面差异与匹配仅供人工复核。"],
         unsupported_conclusions=["侵权、等同、有效性或新颖性判断"],
     )

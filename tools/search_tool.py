@@ -1,8 +1,12 @@
 """Tool: stable lexical retrieval plus an explicit multilingual beta mode."""
 
 import json
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from threading import BoundedSemaphore, Lock
 import time
 from tools.base import Tool, tool_registry
+from tools.runtime import ResourceLimitError, checkpoint
 from storage.datastore import PatentDataStore
 from models.analysis_results import PatentSearchResult, PatentDetailsResult
 from patent_agent.domain import AlgorithmExecution
@@ -76,7 +80,10 @@ class SearchTool(Tool):
                 if any(term.casefold() in query.casefold() for term in terms):
                     expansion_terms.extend(term for term in terms if term.casefold() not in query.casefold())
             query = " ".join([query, *expansion_terms])
-        if cpc_filter:
+        disk_cpc = None
+        if cpc_filter and getattr(storage, "disk_backed", False):
+            disk_cpc = tuple(sorted({str(code).upper().strip() for code in cpc_filter if str(code).strip()}))
+        elif cpc_filter:
             frame = storage.get_all()
             prefixes = tuple(str(code).upper().strip() for code in cpc_filter if str(code).strip())
             mask = frame.get("cpc_codes", __import__("pandas").Series("", index=frame.index)).fillna("").astype(str).map(
@@ -94,10 +101,15 @@ class SearchTool(Tool):
         warnings: list[str] = []
         started = time.perf_counter()
         mode_used = retrieval_mode
+        def searcher(mode):
+            if disk_cpc is not None:
+                return _get_searcher(storage, mode, cpc=disk_cpc)
+            return _get_searcher(storage, mode)
+
+        lexical_searcher = searcher("lexical")
         if retrieval_mode == "multilingual_hybrid_beta":
             try:
-                lexical_searcher = _get_searcher(storage, "lexical")
-                semantic_searcher = _get_searcher(storage, "multilingual_vector_beta")
+                semantic_searcher = searcher("multilingual_vector_beta")
                 lexical = lexical_searcher.hybrid_search(**{
                     **search_args, "top_k": min(top_k * 3, 100),
                 })
@@ -111,14 +123,13 @@ class SearchTool(Tool):
                     "尚未经过专利专家查全率验证。"
                 )
             except Exception as exc:
-                results = _get_searcher(storage, "lexical").hybrid_search(**search_args)
+                results = lexical_searcher.hybrid_search(**search_args)
                 mode_used = "lexical"
-                warnings.append(
-                    "多语言向量检索 Beta 不可用，已明确回退到词法检索："
-                    f"{type(exc).__name__}。请确认标准依赖已安装且首次模型下载可访问后重试。"
-                )
+                reason = (str(exc) if isinstance(exc, ResourceLimitError) else
+                          f"{type(exc).__name__}。请确认标准依赖已安装且首次模型下载可访问后重试。")
+                warnings.append(f"多语言向量检索 Beta 不可用，已明确回退到词法检索：{reason}")
         else:
-            results = _get_searcher(storage, "lexical").hybrid_search(**search_args)
+            results = lexical_searcher.hybrid_search(**search_args)
         query_time = round((time.perf_counter() - started) * 1000, 1)
 
         patents = [
@@ -210,13 +221,19 @@ class ReadPatentDetailsTool(Tool):
         patent_numbers = (patent_numbers or [])[:5]
         if not patent_numbers:
             return PatentDetailsResult(patents=[], warnings=["未提供专利号。"])
-        df = storage.get_all()
-        if df.empty or 'patent_number' not in df.columns:
+        if hasattr(storage, "lookup_numbers"):
+            matched = storage.lookup_numbers(patent_numbers)
+        else:
+            df = storage.get_all()
+            matched = df[df["patent_number"].isin(patent_numbers)] if "patent_number" in df else df
+        if 'patent_number' not in matched.columns:
             return PatentDetailsResult(patents=[], warnings=["数据集中没有公开号字段。"])
-        matched = df[df['patent_number'].isin(patent_numbers)]
 
         results = []
         for _, row in matched.iterrows():
+            if isinstance(row.get("canonical_record_json"), str) and row["canonical_record_json"]:
+                results.append(FullPatent.model_validate_json(row["canonical_record_json"]))
+                continue
             claims = []
             raw_claims = row.get("claims_json", "")
             if isinstance(raw_claims, str) and raw_claims.lstrip().startswith("["):
@@ -225,9 +242,6 @@ class ReadPatentDetailsTool(Tool):
                     claims = [Claim.model_validate(item) for item in json.loads(raw_claims)]
                 except (ValueError, TypeError):
                     claims = []
-            if isinstance(row.get("canonical_record_json"), str) and row["canonical_record_json"]:
-                results.append(FullPatent.model_validate_json(row["canonical_record_json"]))
-                continue
             fp = FullPatent(
                 patent_number=str(row.get("patent_number", "")),
                 normalized_patent_number=str(row.get("normalized_patent_number", "")),
@@ -284,17 +298,93 @@ def _split_lines(val) -> list[str]:
 
 # ── 全局 searcher 缓存 ──
 _searcher_cache: WeakKeyDictionary = WeakKeyDictionary()
+_index_lock = Lock()
+_index_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lexical-index")
+_index_slots = BoundedSemaphore(2)
+_BACKGROUND_THRESHOLD = 100_000
+_WAIT_SECONDS = 85
 
 
-def _get_searcher(storage: PatentDataStore, mode: str = "lexical"):
-    """获取或创建 PatentSearcher（按 dataset 缓存）"""
-    cached = _searcher_cache.setdefault(storage, {})
-    if mode in cached:
-        return cached[mode]
+class _PendingIndex:
+    def __init__(self):
+        self.future = Future()
+        self.progress = 0
 
+    def advance(self, percent):
+        self.progress = percent
+
+
+def _get_searcher(storage: PatentDataStore, mode: str = "lexical", *, cpc=None, wait_ready=False):
+    """Share construction within one exact store/view. Never pin a disposable view."""
+    key = mode, cpc
+    with _index_lock:
+        cached = _searcher_cache.setdefault(storage, OrderedDict())
+        pending = cached.get(key)
+        owner = pending is None
+        if owner:
+            if len(cached) >= 3:
+                victim = next((k for k, job in cached.items() if job.future.done()), None)
+                if victim is None:
+                    raise ResourceLimitError("正在构建多个检索索引，请稍后重试")
+                del cached[victim]
+            pending = cached[key] = _PendingIndex()
+        cached.move_to_end(key)
+
+    def failed(exc):
+        with _index_lock:
+            cached.pop(key, None)
+        pending.future.set_exception(exc)
+
+    def build():
+        try:
+            result = _build_searcher(storage, mode, cpc, pending.advance)
+        except BaseException as exc:
+            failed(exc)
+        else:
+            pending.future.set_result(result)
+
+    if owner:
+        if (getattr(storage, "disk_backed", False) and mode == "lexical"
+                and storage.record_count > _BACKGROUND_THRESHOLD):
+            if not _index_slots.acquire(blocking=False):
+                failed(ResourceLimitError("词法索引构建队列已满，请稍后重试"))
+            else:
+                try:
+                    _index_worker.submit(build).add_done_callback(lambda _: _index_slots.release())
+                except BaseException as exc:
+                    _index_slots.release()
+                    failed(exc)
+        else:
+            build()
+    deadline = time.monotonic() + _WAIT_SECONDS
+    while not pending.future.done():
+        checkpoint()
+        if not wait_ready and time.monotonic() >= deadline:
+            raise ResourceLimitError(f"后台词法索引构建进度 {pending.progress}%，请在完成后重试")
+        wait([pending.future], timeout=.25)
+    return pending.future.result()
+
+
+def prepare_lexical_index(store):
+    """Warm an index explicitly outside the timed query path."""
+    return _get_searcher(store, wait_ready=True)
+
+
+def _build_searcher(storage, mode, cpc, progress):
     from retrieval.search import PatentSearcher
+    from retrieval.sharded import INDEX_COLUMNS, ShardedLexicalSearcher, index_batches
     from retrieval.vector_store import create_vector_store
 
+    disk = getattr(storage, "disk_backed", False)
+    if disk and mode == "lexical":
+        return ShardedLexicalSearcher(storage, _row_to_pseudo_patent, cpc=cpc, progress=progress)
+    if mode != "lexical":
+        # The optional local model uses dense 384-dimensional vectors, plus
+        # normalized copies, input documents and metadata. Budget separately.
+        count = storage.record_count if hasattr(storage, "record_count") else len(storage.get_all())
+        estimate = 512 * 1024**2 + count * (384 * 4 * 3 + 4096)
+        if estimate > SearchTool.memory_budget_mb * 1024**2:
+            raise ResourceLimitError("多语言模型和稠密索引预计超过内存预算。")
     backend = "tfidf" if mode == "lexical" else "sentence_transformers"
     vector_store = create_vector_store(
         persist_dir="./data/chroma_db",
@@ -308,14 +398,16 @@ def _get_searcher(storage: PatentDataStore, mode: str = "lexical"):
 
     # Build or restore the explicit Beta index. The local model itself is
     # downloaded by sentence-transformers on first use.
-    df = storage.get_all()
     restored = False
     index_dir = None
     if mode == "multilingual_vector_beta":
         from patent_agent.application import SearchIndexService
         from retrieval.embedding import MULTILINGUAL_BETA_MODEL
         cache = SearchIndexService()
-        index_dir = cache.directory(storage.dataset_fingerprint(), MULTILINGUAL_BETA_MODEL)
+        fingerprint = storage.dataset_fingerprint()
+        if cpc is not None:
+            fingerprint += json.dumps(cpc, ensure_ascii=False)
+        index_dir = cache.directory(fingerprint, MULTILINGUAL_BETA_MODEL)
         restored = vector_store.load_index(index_dir)
     if restored:
         searcher.index_metadata = {
@@ -324,11 +416,18 @@ def _get_searcher(storage: PatentDataStore, mode: str = "lexical"):
             "index_version": "multilingual-rrf-v1",
             "cache_key": index_dir.name,
         }
-    elif df.empty or 'title' not in df.columns:
-        searcher.build_from_patents([])  # 空索引
     else:
-        patents = [_row_to_pseudo_patent(row) for _, row in df.iterrows()]
-        searcher.build_from_patents(patents)
+        def patents():
+            frames = (frame for _, frame in index_batches(storage, INDEX_COLUMNS, cpc)) if (
+                hasattr(storage, "iter_batches")
+            ) else [storage.get_all()]
+            for frame in frames:
+                if "title" not in frame:
+                    continue
+                for values in frame.itertuples(index=False, name=None):
+                    yield _row_to_pseudo_patent(dict(zip(frame.columns, values)))
+
+        searcher.build_from_patents(patents())
         if index_dir is not None:
             size = vector_store.save_index(index_dir)
             searcher.index_metadata = {
@@ -339,7 +438,6 @@ def _get_searcher(storage: PatentDataStore, mode: str = "lexical"):
                 "cache_key": index_dir.name,
             }
 
-    cached[mode] = searcher
     return searcher
 
 

@@ -105,3 +105,30 @@ def test_repeated_cpc_search_releases_temporary_store_indexes():
         gc.collect()
         assert set(map(id, _searcher_cache)) == before
     assert _get_searcher(store) is original_searcher
+
+
+def test_membership_compiles_once_and_preserves_ties_and_deletions():
+    class AllowList(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+        def __contains__(self, value):
+            raise AssertionError("must compile membership before scoring rows")
+
+    index = InMemoryVectorStore(embedder=_KeywordEmbedder())
+    patents = [_patent(f"P{i:03}", "battery", 2020, "Acme", "H01M") for i in reversed(range(100))]
+    patents.append(_patent("P001", "battery battery", 2021, "Acme", "H01M"))
+    index.build_index(patents)
+    index.mark_deleted(["P002"])
+    for count in (0, 1, 50, 100):
+        ids = AllowList(f"P{i:03}" for i in range(count))
+        filters = {"patent_number": {"$in": ids}}
+        results = index.search("motor", top_k=10, filters=filters)
+        assert ids.scans == 1 and filters["patent_number"]["$in"] is ids
+        expected = sorted((p.patent_number, p.title) for p in patents
+                          if int(p.patent_number[1:]) < count and p.patent_number != "P002")
+        assert [(r.patent_number, r.title) for r in results] == expected[:10]
+        assert all(r.relevance_score == 0.0 for r in results)
