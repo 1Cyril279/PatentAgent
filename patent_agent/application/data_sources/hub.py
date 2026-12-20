@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from engine.adapters.common import merge_patent_records
 from models.patent import PatentRecord
+from patent_agent.application.acquisitions import write_canonical_jsonl
 from patent_agent.application.dataset_publication import publish_dataset
 
 from .connectors import Failure, fetch
@@ -61,6 +62,8 @@ class Hub:
     def __init__(self, container):
         self.container = container
         self.store = container.store
+        self._bound_store = None
+        self._merged = None
         self.path = container.conversation_store.db_path
         with self.tx() as db:
             db.executescript(SCHEMA)
@@ -78,12 +81,12 @@ class Hub:
                 )
 
     @contextmanager
-    def tx(self):
+    def tx(self, *, write=True):
         db = sqlite3.connect(self.path, timeout=3)
         db.row_factory = sqlite3.Row
         try:
             with db:
-                db.execute("BEGIN IMMEDIATE")
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield db
         finally:
             db.close()
@@ -139,7 +142,7 @@ class Hub:
             self.event(db, "credential", key)
 
     def bind_secret(self, s, key, rev):
-        with self.tx() as db:
+        with self.tx(write=False) as db:
             row = db.execute(
                 "SELECT cipher FROM hub_secrets WHERE source=? AND rev=?", (key, rev)
             ).fetchone()
@@ -447,8 +450,31 @@ class Hub:
             )
             update("queued")
 
+    def _bind_library(self, run, spec):
+        """Reject continuation against a different version or reordered cursor."""
+        if not hasattr(self.store, "snapshot"):
+            return
+        if self._bound_store is not self.store:
+            identity = self.store.snapshot(audit={})
+            order = hashlib.sha256()
+            for batch in self.store.iter_batches(["patent_number"]):
+                order.update(dump(batch["patent_number"].astype(str).tolist()).encode())
+            self._library_id = [identity.version_id, identity.content_hash, order.hexdigest()]
+            self._bound_store = self.store
+        if "library_id" in spec:
+            if spec["library_id"] != self._library_id:
+                raise Failure("library_changed")
+            return
+        if run["cursor"]:
+            raise Failure("library_changed")
+        spec["library_id"] = self._library_id
+        with self.tx() as db:
+            if not self.owned(db, run):
+                raise Failure("cancelled")
+            db.execute("UPDATE hub_runs SET spec=? WHERE id=?", (dump(spec), run["id"]))
+
     async def step(self, service=False):
-        r = self.claim(service)
+        r = await asyncio.to_thread(self.claim, service)
         if not r:
             return False
         spec = json.loads(r["spec"])
@@ -457,7 +483,9 @@ class Hub:
         s = Source.model_validate(c["config"])
         call = None
         try:
-            with self.tx() as db:
+            if s.kind == "library":
+                await asyncio.to_thread(self._bind_library, r, spec)
+            with self.tx(write=False) as db:
                 qty = db.execute(
                     "SELECT COALESCE(SUM(qty),0) FROM hub_pages WHERE run=?", (r["id"],)
                 ).fetchone()[0]
@@ -475,8 +503,8 @@ class Hub:
                     day=1
                 )
                 job.end = min(end, month_end)
-            self.bind_secret(s, c["id"], c["rev"])
-            call = self.reserve(r, c, s, job, spec["probe"])
+            await asyncio.to_thread(self.bind_secret, s, c["id"], c["rev"])
+            call = await asyncio.to_thread(self.reserve, r, c, s, job, spec["probe"])
             records, cursor = await fetch(
                 self, s, job, page, size, image[0] if image else ""
             )
@@ -487,26 +515,31 @@ class Hub:
                     cursor = dump([str(job.end), ""])
             if len(records) > size:
                 raise Failure("schema")
-            self.step_result(r, spec, c, s, call, records, cursor, None)
+            await asyncio.to_thread(self.step_result, r, spec, c, s, call, records, cursor, None)
         except Failure as exc:
-            self.step_result(r, spec, c, s, call, [], "", exc)
+            await asyncio.to_thread(self.step_result, r, spec, c, s, call, [], "", exc)
+        return True
+
+    def _check_mode(self, service):
+        with self.tx(write=False) as db:
+            mode = db.execute("SELECT * FROM hub_mode").fetchone()
+        if service:
+            return bool(mode["service"])
+        if mode["service"] and mode["heartbeat"] and mode["heartbeat"] < now() - 150:
+            with self.tx() as db:
+                changed = db.execute(
+                    "UPDATE hub_mode SET service=0 WHERE service=1 AND heartbeat=?",
+                    (mode["heartbeat"],),
+                )
+                if changed.rowcount:
+                    self.event(db, "heartbeat_expired", "embedded")
         return True
 
     async def loop(self, service=False):
         while True:
             try:
-                with self.tx() as db:
-                    mode = db.execute("SELECT * FROM hub_mode").fetchone()
-                    if service and not mode["service"]:
-                        return
-                    if (
-                        not service
-                        and mode["service"]
-                        and mode["heartbeat"]
-                        and mode["heartbeat"] < now() - 150
-                    ):
-                        db.execute("UPDATE hub_mode SET service=0")
-                        self.event(db, "heartbeat_expired", "embedded")
+                if not await asyncio.to_thread(self._check_mode, service):
+                    return
                 if await self.step(service):
                     await asyncio.sleep(0.1)
                     continue
@@ -517,19 +550,28 @@ class Hub:
             await asyncio.sleep(2)
 
     def records(self, key, history=False):
-        with self.tx() as db:
+        with self.tx(write=False) as db:
             r = db.execute("SELECT * FROM hub_runs WHERE id=?", (key,)).fetchone()
             if not r:
                 raise ValueError("unknown_run")
+            final = r["state"] in ("completed", "publishing") and not (history and r["plan"])
+            cached = self._merged
+            if final and cached and cached[0] == key:
+                return cached[1]
             rows = db.execute(
                 """SELECT p.data FROM hub_pages p JOIN hub_runs r ON r.id=p.run
                 WHERE r.id=? OR (? AND r.plan=? AND r.state='completed' AND r.rowid<(
                     SELECT rowid FROM hub_runs WHERE id=?)) ORDER BY r.rowid DESC,p.rowid""",
                 (key, bool(history and r["plan"]), r["plan"], key),
             ).fetchall()
-        return merge_patent_records(
+        values = merge_patent_records(
             PatentRecord.model_validate(v) for page in rows for v in json.loads(page[0])
         )[0]
+        # Keep only the last immutable run. Scheduled history is assembled
+        # afresh because its membership can change when older tasks finish.
+        if final and sum(len(page[0]) for page in rows) <= 16 * 1024**2:
+            self._merged = key, values
+        return values
 
     def report(self, key):
         values = self.records(key)
@@ -542,7 +584,7 @@ class Hub:
             "family_id",
             "legal_status_as_of",
         )
-        with self.tx() as db:
+        with self.tx(write=False) as db:
             attempts = [
                 dict(row)
                 for row in db.execute(
@@ -582,9 +624,8 @@ class Hub:
             if not records:
                 raise ValueError("no_records")
             file = source / "records.jsonl"
-            file.write_text(
-                "".join(v.model_dump_json() + "\n" for v in records), encoding="utf8"
-            )
+            content_hash = await asyncio.to_thread(write_canonical_jsonl, file, records)
+            del records
             manifest = {
                 "schema_version": 1,
                 "dataset_id": dataset,
@@ -597,7 +638,7 @@ class Hub:
                     {
                         "path": file.name,
                         "source_format": "canonical_jsonl",
-                        "sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+                        "sha256": content_hash,
                     }
                 ],
             }

@@ -90,6 +90,67 @@ def test_local_publish(manager):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("pages", [1, 10, 100])
+def test_local_cursor_reads_each_dense_row_once(pages):
+    size = 3
+    frame = pd.DataFrame({
+        "patent_number": [f"CN{n:06}A" for n in range(size * pages)],
+        "title": "电池", "publication_date": "2025-03-01",
+    })
+    reads = []
+
+    def read(rows, columns):
+        reads.extend(range(rows.start, rows.stop))
+        return frame.iloc[rows]
+
+    source = SimpleNamespace(store=SimpleNamespace(record_count=len(frame), take_rows=read))
+    job = Job(name="local", query="电池", sources=["local_search"])
+    cursor = ""
+    ids = []
+    for _ in range(pages):
+        records, cursor = connectors.library(source, job, cursor, size)
+        ids.extend(item.patent_number for item in records)
+    assert cursor == ""
+    assert reads == list(range(len(frame)))
+    assert ids == frame["patent_number"].tolist()
+
+
+def test_local_resume_rejects_cursor_of_reordered_version(manager):
+    from storage.datastore import PatentDataStore
+
+    frame = pd.DataFrame({
+        "patent_number": [f"CN{n:06}A" for n in range(130)],
+        "title": "电池", "publication_date": "2025-03-01",
+    })
+    manager.store = PatentDataStore(frame)
+    run = submit(manager, limit=200)
+    asyncio.run(manager.step())
+    assert state(manager, run)["cursor"] == "100"
+    manager.container.store = PatentDataStore(frame.iloc[::-1].reset_index(drop=True))
+    resumed = hub.Hub(manager.container)
+    asyncio.run(resumed.step())
+    assert state(resumed, run)["reason"] == "library_changed"
+    assert len(resumed.records(run)) == 100
+    with resumed.tx(write=False) as db:
+        assert db.execute("SELECT count(*) FROM hub_calls WHERE run=?", (run,)).fetchone()[0] == 1
+
+
+def test_report_and_pages_share_one_completed_merge(manager, monkeypatch):
+    run = submit(manager)
+    asyncio.run(manager.step())
+    calls = []
+    merge = hub.merge_patent_records
+
+    def count_merge(records):
+        calls.append(1)
+        return merge(records)
+
+    monkeypatch.setattr(hub, "merge_patent_records", count_merge)
+    assert len(manager.records(run)) == manager.report(run)["total"] == 2
+    assert len(manager.records(run)) == 2
+    assert len(calls) == 1
+
+
 def test_partial_and_bulk(manager):
     run = submit(manager, limit=1)
     asyncio.run(manager.step())

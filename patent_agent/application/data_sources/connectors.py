@@ -361,49 +361,52 @@ async def serp(s, j, cursor):
 
 
 def library(container, j, cursor, size):
-    df = container.store.get_all()
-    if df.empty:
-        return [], ""
-    mapping = {
-        k: k
-        for k in (
-            "patent_number",
-            "title",
-            "abstract",
-            "publication_date",
-            "description",
-            "applicants",
-            "inventors",
-            "ipc_codes",
-            "cpc_codes",
-            "family_id",
-        )
-        if k in df
-    }
-    rows = json.loads(df[list(mapping)].to_json(orient="records", date_format="iso"))
+    """Start at the saved physical row. Expand read-ahead only for sparse hits."""
+    store = container.store
+    columns = [
+        "patent_number", "title", "abstract", "publication_date", "description",
+        "applicants", "inventors", "ipc_codes", "cpc_codes", "family_id",
+    ]
+    if hasattr(store, "take_rows"):
+        count = store.record_count
+        read = store.take_rows
+    else:
+        df = store.get_all()
+        count = len(df)
+
+        def read(rows, columns):
+            return df.iloc[rows][[col for col in columns if col in df]]
+
     start = int(cursor or 0)
+    if start < 0:
+        raise Failure("schema")
     result = []
-    for i in range(start, len(rows)):
-        r = rows[i]
-        num = normalized_document_number(r.get("patent_number"))
-        if not num.startswith(j.region) or not split_publication_number(num)[2]:
-            continue
-        if j.operation == "detail":
-            if j.query != num:
+    width = max(1, size)
+    needle = j.query.casefold()
+    while start < count:
+        end = min(start + width, count)
+        frame = read(slice(start, end), columns=columns)
+        mapping = {key: key for key in frame.columns}
+        # Keep the previous null and ISO date conversion without materialising
+        # every document again on each page.
+        rows = json.loads(frame.to_json(orient="records", date_format="iso"))
+        for i, r in enumerate(rows, start):
+            num = normalized_document_number(r.get("patent_number"))
+            if not num.startswith(j.region) or not split_publication_number(num)[2]:
                 continue
-        elif j.query.casefold() not in " ".join(str(v) for v in r.values()).casefold():
-            continue
-        d = iso_date(r.get("publication_date"))
-        if (
-            j.start
-            and (not d or d < str(j.start))
-            or j.end
-            and (not d or d >= str(j.end))
-        ):
-            continue
-        result.append(record(r, mapping, SourceLibrary, j))
-        if len(result) >= size:
-            return result, str(i + 1) if i + 1 < len(rows) else ""
+            if j.operation == "detail":
+                if j.query != num:
+                    continue
+            elif needle not in " ".join(str(v) for v in r.values()).casefold():
+                continue
+            d = iso_date(r.get("publication_date"))
+            if j.start and (not d or d < str(j.start)) or j.end and (not d or d >= str(j.end)):
+                continue
+            result.append(record(r, mapping, SourceLibrary, j))
+            if len(result) >= size:
+                return result, str(i + 1) if i + 1 < count else ""
+        start = end
+        width = min(4096, width * 2)
     return result, ""
 
 

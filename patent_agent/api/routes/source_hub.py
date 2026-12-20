@@ -113,7 +113,7 @@ def dashboard(h: HubDep):
     except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError):
         available = []
         error = "可信目录校验失败"
-    with h.tx() as db:
+    with h.tx(write=False) as db:
 
         def rows(sql):
             return [dict(row) for row in db.execute(sql)]
@@ -193,7 +193,7 @@ def action(key: str, body: Action, h: HubDep):
 
 @router.post("/sources/{key}/rollback/{version}")
 def rollback(key: str, version: int, body: Action, h: HubDep):
-    with h.tx() as db:
+    with h.tx(write=False) as db:
         row = db.execute(
             "SELECT config FROM hub_versions WHERE source=? AND rev=?", (key, version)
         ).fetchone()
@@ -208,7 +208,7 @@ def rollback(key: str, version: int, body: Action, h: HubDep):
 
 @router.post("/sources/{key}/tools")
 async def discover(key: str, h: HubDep):
-    with h.tx() as db:
+    with h.tx(write=False) as db:
         row = db.execute(
             "SELECT config,rev FROM hub_sources WHERE id=?", (key,)
         ).fetchone()
@@ -391,7 +391,7 @@ async def scheduler(mode: Literal["embedded", "service"], h: HubDep):
             )
             for _ in range(120):
                 await asyncio.sleep(0.25)
-                with h.tx() as db:
+                with h.tx(write=False) as db:
                     if db.execute("SELECT heartbeat FROM hub_mode").fetchone()[0]:
                         return {"ok": True}
                 if proc.returncode is not None:

@@ -99,6 +99,17 @@ class AcquisitionRequest(BaseModel):
 def now(): return datetime.now(timezone.utc).isoformat()
 def digest(value): return hashlib.sha256(value.encode()).hexdigest()
 
+
+def write_canonical_jsonl(path, records):
+    """Hash the exact UTF-8 bytes written on all platforms in one pass."""
+    sha = hashlib.sha256()
+    with path.open("xb") as output:
+        for record in records:
+            line = (record.model_dump_json() + "\n").encode("utf-8")
+            output.write(line)
+            sha.update(line)
+    return sha.hexdigest()
+
 def sources():
     credentials = bool(os.getenv("EPO_OPS_CONSUMER_KEY") and os.getenv("EPO_OPS_CONSUMER_SECRET"))
     return [
@@ -302,6 +313,7 @@ class AcquisitionService:
         job=await self.get(ident)
         if job["state"]!="queued" or job["cancel_requested"]:return
         req=job["request"];records=[];pages=0;total=None;observed=now()
+        seen = set()
         metrics={"pages":0,"record_count":0,"matched_set_complete":False,"field_status":{"bibliographic":"fetched","abstract":"source_dependent","classifications":"source_dependent","family_id":"source_dependent","claims":"not_fetched","description":"not_fetched","family":"not_fetched","legal":"not_fetched"},"observed_at":observed}
         stage=self.container.settings.data_root/".patentagent"/"acquisitions"/ident
         try:
@@ -313,7 +325,8 @@ class AcquisitionService:
                         count,page=await client.search_page(req["query"],start,min(start+99,req["limit"]))
                         if total is not None and count!=total:raise AcquisitionError("result_count_changed_during_acquisition")
                         total=count;records.extend(page);pages+=1
-                        if len({r.normalized_patent_number for r in records})!=len(records):raise AcquisitionError("duplicate_publications_across_pages")
+                        seen.update(r.normalized_patent_number for r in page)
+                        if len(seen)!=len(records):raise AcquisitionError("duplicate_publications_across_pages")
                         metrics.update({"pages":pages,"record_count":len(records),"total_matched":total,"quota_headers":client.quota,"response_hashes":client.response_hashes})
                         await self.update(ident,"running",metrics)
                         if len(records)>=total:break
@@ -326,9 +339,9 @@ class AcquisitionService:
             source=stage/"source";source.mkdir(parents=True,exist_ok=False)
             path=source/"records.jsonl"
             for record in records:record.provenance.imported_at=observed
-            path.write_text("".join(r.model_dump_json()+"\n" for r in records),encoding="utf-8")
+            file_hash = await asyncio.to_thread(write_canonical_jsonl, path, records)
             dataset_id=req["dataset_id"] or "dataset_"+uuid4().hex
-            manifest={"schema_version":1,"dataset_id":dataset_id,"source_name":"EPO OPS","source_uri":OPS_ROOT+"/published-data/search/biblio","retrieved_at":observed,"data_as_of":"","license_note":"EPO OPS terms; limited bibliographic scope", "files":[{"path":path.name,"source_format":"canonical_jsonl","sha256":hashlib.sha256(path.read_bytes()).hexdigest()}]}
+            manifest={"schema_version":1,"dataset_id":dataset_id,"source_name":"EPO OPS","source_uri":OPS_ROOT+"/published-data/search/biblio","retrieved_at":observed,"data_as_of":"","license_note":"EPO OPS terms; limited bibliographic scope", "files":[{"path":path.name,"source_format":"canonical_jsonl","sha256":file_hash}]}
             (source/"patentagent-import.json").write_text(json.dumps(manifest,ensure_ascii=False),encoding="utf-8")
             store=await asyncio.to_thread((self.container.dataset_service or DatasetImportService()).load,str(source),"canonical_jsonl")
             if store._import_report.get("records_failed"):raise AcquisitionError("canonical_replay_failed")
