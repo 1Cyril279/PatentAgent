@@ -99,3 +99,43 @@ def test_scoped_write_keeps_parent_dataset_version_in_approval(setup_monitor):
     result=approve_run(tool,value,{**params,"scope":{"patent_numbers":["US1A1"]}})
     assert result.result_metadata["baseline_updated"] is True
     assert result.result_metadata["definition"]["scope"]=={"patent_numbers":["US1A1"]}
+
+
+def test_monitor_does_not_expand_full_store_and_detects_mid_query_change(setup_monitor, monkeypatch):
+    path, value, tool, params = setup_monitor
+    original = value.lookup_numbers
+    seen = []
+
+    def lookup(numbers, *args, **kwargs):
+        seen.append(list(numbers))
+        frame = original(numbers, *args, **kwargs)
+        value.get_all().loc[0, "title"] = "changed before commit"
+        return frame
+
+    monkeypatch.setattr(value, "lookup_numbers", lookup)
+    with pytest.raises(PermissionError, match="dataset changed"):
+        approve_run(tool, value, params)
+    assert seen == [["US1A1"]]
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT count(*) FROM monitor_baselines_v3").fetchone()[0] == 0
+
+
+def test_cancellation_rolls_back_monitor_writes(setup_monitor, monkeypatch):
+    path, value, tool, params = setup_monitor
+    approve_run(tool, value, params)
+    row = monitoring.read_baseline(params, value)
+    value.get_all().loc[0, "applicants"] = "New applicant"
+    calls = 0
+
+    def stop_at_commit():
+        nonlocal calls
+        calls += 1
+        if calls == 5:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(monitoring, "checkpoint", stop_at_commit)
+    with pytest.raises(asyncio.CancelledError):
+        approve_run(tool, value, params)
+    assert monitoring.read_baseline(params, value) == row
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT count(*) FROM monitor_runs_v2").fetchone()[0] == 1
