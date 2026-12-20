@@ -17,14 +17,14 @@ class LifecycleTool(Tool):
     evidence_level = "descriptive_statistics"
 
     async def execute(self, storage: PatentDataStore) -> SCurveResult:
-        df = storage.get_all()
+        df = storage.get_columns(['year', 'month', 'publication_date'])
         yearly = df.groupby('year').size().reset_index(name='count').sort_values('year')
         result = lifecycle.fit_logistic_curve(yearly)
         result.summary = "按公开日期统计年度公开量、累计公开量与同比变化；不输出生命周期阶段判定。"
         result.result_metadata["date_semantics"] = "publication_date"
         from engine.trend import audit_publication_time_coverage
         time_audit, warnings = audit_publication_time_coverage(
-            df, storage.audit().get("data_as_of", ""),
+            df, storage.data_as_of(),
         )
         result.result_metadata["time_coverage"] = time_audit
         result.warnings.extend(warnings)

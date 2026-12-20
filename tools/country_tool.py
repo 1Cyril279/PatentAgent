@@ -18,7 +18,7 @@ class CountryTool(Tool):
     evidence_level = "descriptive_statistics"
 
     async def execute(self, storage: PatentDataStore) -> CountryDistResult:
-        df = storage.get_all()
+        df = storage.get_columns(['country'])
         result = country_analysis.compute_country_distribution(df)
         result.summary = f"主公开号首次公开局分布包含 {len(result.data)} 个局；该分布不是同族市场覆盖。"
         result.result_metadata["geography_semantics"] = "first_publication_office"

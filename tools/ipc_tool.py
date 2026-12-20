@@ -29,7 +29,7 @@ class IPCTool(Tool):
     async def execute(
         self, storage: PatentDataStore, count_mode: str = "assignment_count",
     ) -> IPCMatrixResult:
-        df = storage.get_all()
+        df = storage.iter_batches(["year", "ipc", "patent_number", "family_id"])
         result = ipc_analysis.compute_ipc_year_matrix(df, count_mode)
         result.algorithm_execution = AlgorithmExecution(
             algorithm_id=f"ipc_publication_matrix_{count_mode}",

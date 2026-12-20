@@ -50,24 +50,55 @@ def compute_ipc_year_matrix(
     df: pd.DataFrame, count_mode: str = "assignment_count",
 ) -> IPCMatrixResult:
     """年份 × IPC 部级（A–H）交叉分布矩阵"""
-    expanded, invalid_codes = _expand_ipc_sections(df, count_mode)
-    if expanded.empty:
+    from collections import Counter
+    from tools.runtime import checkpoint
+    if count_mode not in {"assignment_count", "unique_patents", "family_normalized"}:
+        raise ValueError(f"未知 IPC 计数模式: {count_mode}")
+    counts = Counter()
+    invalid_count = 0
+    examples = set()
+    seen = set()
+    for batch in ([df] if isinstance(df, pd.DataFrame) else df):
+        checkpoint()
+        for pos, year, ipc, number, family in batch.reindex(
+            columns=["year", "ipc", "patent_number", "family_id"], fill_value=""
+        ).itertuples(name=None):
+            if pd.isna(year) or not ipc:
+                continue
+            year = int(year)
+            for code in str(ipc).split(";"):
+                code = code.strip().upper()
+                if not code:
+                    continue
+                section = code[0]
+                if section not in VALID_IPC_SECTIONS:
+                    invalid_count += 1
+                    examples.add(code)
+                    if len(examples) > 20:
+                        examples.remove(max(examples))
+                    continue
+                if count_mode != "assignment_count":
+                    key = str(number or pos)
+                    if count_mode == "family_normalized":
+                        key = str(family or "").strip() or f"patent:{key}"
+                    entry = (year, section, key)
+                    if entry in seen:
+                        continue
+                    seen.add(entry)
+                counts[year, section] += 1
+    if not counts:
         return IPCMatrixResult(
             result_type="ipc_matrix",
             years=[], sections=[], matrix=[],
             result_metadata={
                 "count_mode": count_mode,
                 "metric_label": _metric_label(count_mode),
-                "invalid_ipc_count": len(invalid_codes),
+                "invalid_ipc_count": invalid_count,
             },
         )
-    pivot = expanded.pivot_table(
-        index='year', columns='section',
-        aggfunc='size', fill_value=0,
-    )
-    years_sorted = sorted(pivot.index.tolist())
-    sections_sorted = sorted(pivot.columns.tolist())
-    matrix = [[int(pivot.loc[y, s]) for s in sections_sorted] for y in years_sorted]
+    years_sorted = sorted({year for year, _ in counts})
+    sections_sorted = sorted({section for _, section in counts})
+    matrix = [[counts[y, s] for s in sections_sorted] for y in years_sorted]
     return IPCMatrixResult(
         result_type="ipc_matrix",
         years=years_sorted,
@@ -77,12 +108,12 @@ def compute_ipc_year_matrix(
             "count_mode": count_mode,
             "metric_label": _metric_label(count_mode),
             "valid_sections": list("ABCDEFGH"),
-            "invalid_ipc_count": len(invalid_codes),
-            "invalid_ipc_examples": sorted(set(invalid_codes))[:20],
+            "invalid_ipc_count": invalid_count,
+            "invalid_ipc_examples": sorted(examples),
         },
         warnings=(
-            [f"发现 {len(invalid_codes)} 个非 A-H IPC 标注，已排除并写入数据质量元数据。"]
-            if invalid_codes else []
+            [f"发现 {invalid_count} 个非 A-H IPC 标注，已排除并写入数据质量元数据。"]
+            if invalid_count else []
         ),
     )
 
