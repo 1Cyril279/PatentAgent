@@ -159,3 +159,36 @@ jobs:
           path: |
             frontend/offline-service.log
             frontend/test-results/
+
+  capacity:
+    name: scheduled-capacity
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PYTHONHASHSEED: "0"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      LOKY_MAX_CPU_COUNT: "4"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.30"
+          python-version: "3.13"
+      - run: uv sync --frozen --extra mcp --group dev
+      - name: Run capacity matrix
+        run: |
+          status=0
+          for size in 1000 10000 300000 1000000; do
+            uv run --frozen python -m scripts.benchmark_capacity --records "$size" --extended --output "capacity-$size.jsonl" || status=1
+          done
+          uv run --frozen python -m scripts.benchmark_capacity --records 1000000 --relations --output capacity-relations.jsonl || status=1
+          exit "$status"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capacity-${{ github.sha }}
+          path: capacity-*.jsonl
+          if-no-files-found: error

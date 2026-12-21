@@ -15,6 +15,7 @@ class DatasetRuntimeManager:
 
     def __init__(self, repository: Any, importer: DatasetImportService, capacity: int = 1, max_bytes: int = 2**31):
         self._pending = {}
+        self._cold_load = asyncio.Lock()
         self._sizes = {}
         self.max_bytes = max_bytes
         self.repository = repository
@@ -39,7 +40,7 @@ class DatasetRuntimeManager:
             self._stores.move_to_end(version_id)
             return store
         if version_id not in self._pending:
-            task = asyncio.create_task(self._load(version_id))
+            task = asyncio.create_task(self._load_serially(version_id))
             self._pending[version_id] = task
             def done(completed):
                 self._pending.pop(version_id, None)
@@ -47,6 +48,15 @@ class DatasetRuntimeManager:
                     completed.exception()
             task.add_done_callback(done)
         return await asyncio.shield(self._pending[version_id])
+
+    async def _load_serially(self, version_id):
+        # Only one version can materialize its hot columns at a time. Waiters
+        # share the shielded task and a concurrent publication may satisfy it.
+        async with self._cold_load:
+            if version_id in self._stores:
+                self._stores.move_to_end(version_id)
+                return self._stores[version_id]
+            return await self._load(version_id)
 
     async def _load(self, version_id):
         record = await self.repository.get_dataset_version(version_id)

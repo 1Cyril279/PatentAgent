@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 from collections import defaultdict
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Iterable
 
 from engine.adapters.base import PatentAdapter
@@ -106,7 +106,10 @@ class PatentDatasetImporter:
                 actual = _sha256(path)
                 if actual.lower() != expected_hash.lower():
                     raise ValueError(f"导入文件校验失败: {path.name}")
-            adapter, resolved_format = self._resolve_adapter(path, declared_format)
+            if (stage is not None and declared_format == "auto"
+                    and path.suffix.lower() == ".json" and path.stat().st_size > 32 * 2**20):
+                raise ValueError(f"{path.name} 超过非流式格式 32 MiB 上限，请拆分文件")
+            adapter, resolved_format = self._resolve_adapter(path, declared_format, managed=stage is not None)
             if adapter is None:
                 report.file_detections.append(FileDetection(
                     file=path.name, source_format="auto", method="unknown", matched=False,
@@ -273,7 +276,7 @@ class PatentDatasetImporter:
             and path.name not in {"patentagent-import.json", "manifest.json"}
         ]
 
-    def _resolve_adapter(self, path: Path, source_format: str) -> tuple[PatentAdapter | None, str]:
+    def _resolve_adapter(self, path: Path, source_format: str, *, managed=False) -> tuple[PatentAdapter | None, str]:
         if source_format != "auto":
             adapter_type = FORMAT_ADAPTERS.get(source_format)
             if adapter_type is None:
@@ -281,10 +284,16 @@ class PatentDatasetImporter:
             # An explicit format is the recovery path for a valid vendor export
             # whose wrapper or extension differs from our content signature.
             # Parsing remains strict and reports a structured parse_failed issue.
-            return adapter_type(), source_format
+            adapter = adapter_type()
+            adapter._managed_import = managed
+            return adapter, source_format
         matches: list[tuple[PatentAdapter, str]] = []
         for format_name, adapter_type in FORMAT_ADAPTERS.items():
             adapter = next((item for item in self.adapters if isinstance(item, adapter_type)), adapter_type())
+            if managed:
+                # Keep diagnostics and read policy local to this import.
+                adapter = copy(adapter)
+                adapter._managed_import = True
             if adapter.detect(str(path)):
                 matches.append((adapter, format_name))
         if len(matches) == 1:

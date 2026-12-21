@@ -18,11 +18,15 @@
 
 ## 快速开始
 
-[下载 V3.3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.2) · [校验并解压应用包](docs/development/reliability-and-release.md#校验与升级) · [更新日志](CHANGELOG.md)
+[下载 V3.4.0](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.4.0) · [校验并解压应用包](docs/development/reliability-and-release.md#校验与升级) · [更新日志](CHANGELOG.md)
 
-**Windows 10/11 x64** 可在 [Releases](https://github.com/1Cyril279/PatentAgent/releases/latest) 中查找以 `-win-x64.exe` 结尾的安装包。双击安装后，从桌面或开始菜单打开 PatentAgent。浏览器会自动打开工作台。使用期间请保留启动窗口，关闭它会停止本地服务。
+**macOS（Apple Silicon）** 下载 V3.4.0 的 `PatentAgent-V3.4.0-macOS-arm64.pkg`，按[校验说明](docs/development/reliability-and-release.md#校验与升级)核对文件，再安装到「应用程序」。包内含运行环境，启动后自动打开浏览器。退出 PatentAgent 即停止服务。安装包未签名、未公证，系统可能阻止安装，此时可使用源码安装。
 
-启动窗口每次打开都会检查 GitHub 稳定版。保存工作后，点击「一键更新并重启」即可下载并校验安装包。断网仍可使用本地功能。程序安装在 `%LOCALAPPDATA%\PatentAgent\app`，同级的 `my_patents` 和 `.patentagent` 保存专利数据与会话。安装版不会自动迁移源码版数据。[构建、发布与卸载说明](windows/README.md)
+V3.4.0 增加分批导入、分片检索和大数据集分析。百万条合成样本上验证了 20 万条内部引证和 10 万件共同申请。见[四项工具的适用条件与复测方法](docs/development/million-capacity-acceptance.md)。
+
+**Windows 10/11 x64** 本次没有更新安装包。可在 [V3.3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.2) 中查找以 `-win-x64.exe` 结尾的安装包。双击安装后，从桌面或开始菜单打开 PatentAgent。浏览器会自动打开工作台。使用期间请保留启动窗口，关闭它会停止本地服务。
+
+启动窗口每次打开都会检查 GitHub 稳定版。仅当目标版本提供 Windows 安装包时才可使用「一键更新并重启」。断网仍可使用本地功能。程序安装在 `%LOCALAPPDATA%\PatentAgent\app`，同级的 `my_patents` 和 `.patentagent` 保存专利数据与会话。安装版不会自动迁移源码版数据。[构建、发布与卸载说明](windows/README.md)
 
 **源码安装** 从旧版升级时，先停止服务，备份数据目录和 SQLite 会话库，再按下方命令重新安装依赖。
 
@@ -106,7 +110,7 @@ PatentAgent 已收录于 [Glama MCP 目录](https://glama.ai/mcp/servers/1Cyril2
 
 快捷工具适合已知分析问题。若要让 Agent 选择工具，在「设置」新增供应商配置，填写模型和端点，选择「保存并连接」。例如，绑定三条演示记录后提问「按申请日统计申请数，按年分组」，然后核对实际工具参数。使用远程供应商时，问题和用于回答的工具结果会经该服务处理；凭据保存在后端进程内存，重启后重新输入。
 
-V3.3.1 的 MCP 提供 **28 个工具**，包括 Web 和 Agent 共用的 26 个工具，以及新增的[专利比较和会话报告导出](docs/mcp-quality.md)。上述历史评级未覆盖这两个新增工具。stdio 模式可从项目根目录直接对仓库样例启动：
+V3.4.0 的 MCP 提供 **28 个工具**，包括 Web 和 Agent 共用的 26 个工具，以及新增的[专利比较和会话报告导出](docs/mcp-quality.md)。上述历史评级未覆盖这两个新增工具。stdio 模式可从项目根目录直接对仓库样例启动：
 
 ```bash
 MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py

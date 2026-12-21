@@ -262,31 +262,46 @@ class Tool(ABC):
     async def run(self, storage: PatentDataStore, **params):
         """统一执行入口：参数校验、能力门禁、结果质量和追踪元数据。"""
         clean = self.validate_params(params)
-        with phase("prepare"):
-            prepared = await run_cpu(self._prepare, storage, clean)
-        scope, execution_storage, capability, estimated_input_mb = prepared
-        started = time.perf_counter()
-        execute_params = {key: value for key, value in clean.items() if key != "scope"}
         try:
-            async with asyncio.timeout(self.max_execution_seconds):
-                if self.cpu_bound:
+            # The monitoring writer has its own approval and commit boundary.
+            # Never time it out during bookkeeping after a successful write.
+            if self.cpu_bound:
+                async with asyncio.timeout(self.max_execution_seconds):
+                    return await run_cpu(self._run_read, storage, clean)
+            from patent_agent.application.monitoring import run_parameters
+            prepared = await run_cpu(self._prepare, storage, clean)
+            execute_params = {key: value for key, value in clean.items() if key != "scope"}
+            started = time.perf_counter()
+            token = run_parameters.set(clean)
+            try:
+                async with asyncio.timeout(self.max_execution_seconds):
                     result = await run_cpu(
-                        _run_execute_callable,
-                        self.execute, execution_storage, execute_params,
+                        _run_execute_callable, self.execute, prepared[1], execute_params,
                     )
-                else:
-                    from patent_agent.application.monitoring import run_parameters
-                    token = run_parameters.set(clean)
-                    try:
-                        result = await run_cpu(_run_execute_callable, self.execute, execution_storage, execute_params)
-                    finally:
-                        run_parameters.reset(token)
+            finally:
+                run_parameters.reset(token)
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+            return await run_cpu(
+                self._finish, storage, clean, prepared, execute_params, result, elapsed_ms,
+            )
         except TimeoutError as exc:
             raise TimeoutError(
                 f"工具 {self.name} 超过最大执行时间 {self.max_execution_seconds:g} 秒"
             ) from exc
-        elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
-        return await run_cpu(self._finish, storage, clean, prepared, execute_params, result, elapsed_ms)
+
+    def _run_read(self, storage, clean):
+        from tools.runtime import checkpoint, reserve_workspace
+        with phase("prepare"):
+            prepared = self._prepare(storage, clean)
+        checkpoint()
+        with reserve_workspace(prepared[3]):
+            execute_params = {key: value for key, value in clean.items() if key != "scope"}
+            started = time.perf_counter()
+            result = _run_execute_callable(self.execute, prepared[1], execute_params)
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+            checkpoint()
+            with phase("finish"):
+                return self._finish(storage, clean, prepared, execute_params, result, elapsed_ms)
 
     def _prepare(self, storage, clean):
         scope = AnalysisScope.model_validate(clean.get("scope", {}))
@@ -319,9 +334,14 @@ class Tool(ABC):
                 f"工具 {self.name} 输入数据约 {estimated_input_mb:g} MiB，超过内存预算 "
                 f"{self.memory_budget_mb:g} MiB；请先使用 scope 缩小范围。"
             )
-        if self.name in {"analyze_patent_valuation", "analyze_tech_roadmap", "analyze_citation_network"}:
+        from engine.citation import compact_graph
+        compact = compact_graph(execution_storage)
+        if (not compact and self.name in {
+            "analyze_patent_valuation", "analyze_tech_roadmap", "analyze_citation_network",
+        }):
             from engine.citation import check_graph_budget
-            check_graph_budget(execution_storage, self.memory_budget_mb)
+            graph_mb = check_graph_budget(execution_storage, self.memory_budget_mb - estimated_input_mb)
+            estimated_input_mb = round(estimated_input_mb + graph_mb, 2)
         capability = self.availability(execution_storage)
         if not capability["available"]:
             raise ValueError(capability["reason"] or "当前数据无法执行该工具")
@@ -561,6 +581,30 @@ class Tool(ABC):
         }
 
 
+class CatalogView:
+    """Memoize field measurements only during the current capability enumeration."""
+
+    def __init__(self, store):
+        self.store = store
+        self._audit = None
+        self.coverage = {}
+
+    def audit(self):
+        if self._audit is None:
+            self._audit = self.store.audit()
+            self.coverage.update(self._audit["field_coverage"])
+        return self._audit
+
+    def field_coverage(self, field):
+        self.audit()
+        if field not in self.coverage:
+            self.coverage[field] = self.store.field_coverage(field)
+        return self.coverage[field]
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+
 class ToolRegistry:
     """Tool 注册表（单例）"""
 
@@ -580,6 +624,8 @@ class ToolRegistry:
     def get_all_schemas(self, storage: PatentDataStore | None = None,
                         for_llm: bool = False) -> list[dict]:
         """获取所有 Tool 的 JSON Schema（供 LLM function calling）"""
+        if storage is not None:
+            storage = CatalogView(storage)
         if for_llm:
             if storage is None:
                 raise ValueError("LLM 能力目录需要当前数据存储")

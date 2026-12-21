@@ -13,6 +13,7 @@ from retrieval.embedding import MULTILINGUAL_BETA_MODEL
 from patent_agent.infrastructure import AppContainer
 from patent_agent.infrastructure.observability import current_trace_id
 from tools import tool_registry
+from tools.base import CatalogView
 
 
 router = APIRouter(prefix="/api", tags=["tools"])
@@ -76,6 +77,7 @@ CAPABILITY_GROUPS = [
 
 
 def tools_catalog(dataset, unavailable_reason="尚未加载数据"):
+    dataset = CatalogView(dataset) if dataset is not None else None
     return {"tools": [{
         "name": tool.name,
         "description": tool.description,
@@ -101,6 +103,7 @@ async def list_tools(container: AppContainer = Depends(get_container), session_i
 @router.get("/capabilities")
 async def list_capabilities(container: AppContainer = Depends(get_container), session_id: str | None = None):
     dataset = await resolve_dataset(container, session_id)
+    dataset = CatalogView(dataset) if dataset is not None else None
     tools = {tool.name: tool for tool in tool_registry.list_tools()}
     groups = []
     for definition in CAPABILITY_GROUPS:
@@ -189,19 +192,25 @@ async def run_tool(
     if container.conversation_store is None:
         raise HTTPException(503, "会话存储尚未初始化")
     repo = container.conversation_store
-    snapshot = await asyncio.to_thread(dataset.snapshot)
-    fingerprint = snapshot.content_hash
+    provenance = getattr(result, "provenance", None)
+    if provenance and not source_info:
+        fingerprint = provenance.dataset_content_hash
+        version_id = provenance.dataset_version_id
+    else:
+        snapshot = await asyncio.to_thread(dataset.snapshot)
+        fingerprint = snapshot.content_hash
+        version_id = snapshot.version_id
     if source_info:
         current = await repo.get_session(req.session_id)
         if current.get("dataset_version_id") != snapshot.version_id:
             raise HTTPException(409, "source_dataset_changed")
     await repo.ensure_session(
         req.session_id, fingerprint,
-        dataset_version_id=snapshot.version_id,
+        dataset_version_id=version_id,
     )
     turn_id = await repo.start_turn(
         req.session_id, "", origin="quick_tool",
-        dataset_version_id=snapshot.version_id,
+        dataset_version_id=version_id,
         trace_id=current_trace_id(),
     )
     execution_id = f"quick_{tool_name}_{datetime.now().strftime('%Y%m%d%H%M%S%f')}"

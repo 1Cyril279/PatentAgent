@@ -137,6 +137,11 @@ export default function App() {
   const scroller = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
   const previousHeight = useRef<number | null>(null);
+  // Keep one page of bubbles mounted even after many history loads.
+  const windowSize = 80;
+  const [newer, setNewer] = useState(0);
+  const windowEnd = Math.max(0, messages.length - newer);
+  const windowStart = Math.max(0, windowEnd - windowSize);
   const [beforeId, setBeforeId] = useState<number | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
 
@@ -207,7 +212,7 @@ export default function App() {
     } else if (followLatest.current) {
       messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
     }
-  }, [messages, route]);
+  }, [messages, route, newer]);
 
   const refreshSessionList = async () => {
     const result = await fetchSessions();
@@ -227,12 +232,24 @@ export default function App() {
     const restored = messagesFromSession(detail);
     setBeforeId(detail.before_id ?? null);
     previousHeight.current = null;
+    setNewer(0);
     followLatest.current = true;
     setPendingClarificationTurnId([...restored].reverse().find(m => m.clarification)?.clarification?.turnId);
     setMessages(restored.length ? restored : [{id:"welcome-" + id, role:"assistant", content:""}]);
   };
 
+  function changeWindow(skip: number) {
+    previousHeight.current = null;
+    followLatest.current = skip === 0;
+    setNewer(skip);
+    if (scroller.current) scroller.current.scrollTop = 0;
+  }
+
   async function loadOlder() {
+    if (windowStart > 0) {
+      changeWindow(newer + Math.min(windowStart, windowSize));
+      return;
+    }
     if (!beforeId || loadingOlder || sessionBusy) return;
     const request = sessionSwitchRequestRef.current;
     setLoadingOlder(true);
@@ -240,7 +257,9 @@ export default function App() {
       const page = await fetchSessionPage(activeSessionId, beforeId);
       if (request !== sessionSwitchRequestRef.current || activeSessionId !== currentId.current) return;
       const older = messagesFromSession(page);
-      previousHeight.current = scroller.current?.scrollHeight ?? null;
+      const overflow = Math.max(0, windowEnd + older.length - windowSize);
+      if (overflow) changeWindow(newer + overflow);
+      else previousHeight.current = scroller.current?.scrollHeight ?? null;
       followLatest.current = false;
       setBeforeId(page.before_id ?? null);
       setMessages(current => [...older, ...current]);
@@ -340,6 +359,7 @@ export default function App() {
   // ── Quick tool ──
   const handleQuickTool = async (toolName: string, params: Record<string, unknown> = {}) => {
     if (sessionBusy) return;
+    changeWindow(0);
     if (!activeSessionId || summaryQuery.isPending) {
       setError({key:"errors.sessionInitializing"});
       return;
@@ -405,6 +425,7 @@ export default function App() {
     if (!text) return;
 
     if (sessionBusy) return;
+    changeWindow(0);
     if (!activeSessionId || summaryQuery.isPending) {
       setError({key:"errors.sessionInitializing"});
       return;
@@ -424,6 +445,7 @@ export default function App() {
     setError(null);
     setIsStreaming(true);
 
+    setNewer(0);
     followLatest.current = true;
     // Add user message
     const userMsg: Message = {
@@ -763,11 +785,15 @@ export default function App() {
           followLatest.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 48;
         }}>
           <div className="mx-auto max-w-[1120px] space-y-4 pb-8">
-            {beforeId && <button disabled={loadingOlder || sessionBusy} className="block mx-auto text-sm text-blue-700 disabled:opacity-50" onClick={loadOlder}>
+            {(beforeId || windowStart > 0) && <button disabled={loadingOlder || sessionBusy} className="block mx-auto text-sm text-blue-700 disabled:opacity-50" onClick={loadOlder}>
               {en ? "Load earlier messages" : "加载更早的消息"}
             </button>}
             {!hasUserConversation && capabilities.length > 0 && <div className="rounded-3xl border border-blue-100 bg-gradient-to-br from-white to-blue-50/70 p-5 shadow-sm"><div className="mb-4"><div className="text-xs font-semibold uppercase tracking-widest text-blue-600">{t("home.dispatcher")}</div><h1 className="mt-1 text-xl font-bold text-slate-900">{t("home.title")}</h1><p className="mt-1 text-sm text-slate-500">{t("home.subtitle")}</p></div><CapabilityCards capabilities={capabilities} onPrompt={choosePrompt} compact /></div>}
-            {messages.map(msg => <MessageBubble key={msg.id} message={msg} onReview={onReview} onRetry={onRetry} onFollowup={onFollowup} onResynthesize={onResynthesize} />)}
+            {messages.slice(windowStart, windowEnd).map(msg => <MessageBubble key={msg.id} message={msg} onReview={onReview} onRetry={onRetry} onFollowup={onFollowup} onResynthesize={onResynthesize} />)}
+            {newer > 0 && <div className="flex justify-center gap-4 text-sm text-blue-700">
+              <button onClick={() => changeWindow(Math.max(0, newer - windowSize))}>{en ? "Newer messages" : "查看较新的消息"}</button>
+              <button onClick={() => changeWindow(0)}>{en ? "Latest messages" : "回到最新消息"}</button>
+            </div>}
             <div ref={messagesEndRef} />
           </div>
         </div>

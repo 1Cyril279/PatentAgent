@@ -40,7 +40,9 @@ async def run_cpu(func, *args, **kwargs):
     if _cancel.get() is not None:
         checkpoint()
         return func(*args, **kwargs)
-    if not _slots.acquire(False):
+    with phase("admission"):
+        accepted = _slots.acquire(False)
+    if not accepted:
         raise ResourceLimitError("计算队列已满，请稍后重试")
     cancel = threading.Event()
     start = time.perf_counter()
@@ -65,3 +67,22 @@ async def run_cpu(func, *args, **kwargs):
         cancel.set()
         future.cancel()
         raise
+
+# Shared worker workspace (MiB), excluding the resident dataset and persistent indexes.
+_workspace_lock = threading.Lock()
+_workspace_limit = 2048
+_workspace_in_use = 0.0
+
+
+@contextmanager
+def reserve_workspace(mib):
+    global _workspace_in_use
+    with _workspace_lock:
+        if _workspace_in_use + mib > _workspace_limit:
+            raise ResourceLimitError("并发计算内存预算不足，请等待其他任务完成后重试")
+        _workspace_in_use += mib
+    try:
+        yield
+    finally:
+        with _workspace_lock:
+            _workspace_in_use = max(0.0, _workspace_in_use - mib)

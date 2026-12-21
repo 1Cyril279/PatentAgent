@@ -160,10 +160,13 @@ def rank_patents_by_value(patents: list,
         from engine.citation import compute_all_shared_specialization
         ss_scores = compute_all_shared_specialization(citation_graph)
 
-    indicators = compute_patent_value_indicators(
-        patents, citation_graph=citation_graph, ss_scores=ss_scores,
-    )
-    scored = indicators.data
+    if isinstance(patents, _CompressedScreening):
+        scored = patents.rows
+    else:
+        indicators = compute_patent_value_indicators(
+            patents, citation_graph=citation_graph, ss_scores=ss_scores,
+        )
+        scored = indicators.data
     if not scored:
         return []
     import pandas as pd
@@ -181,6 +184,9 @@ def rank_patents_by_value(patents: list,
         "shared_specialization", "reachability_out_degree", "bibliographical_coupling",
     }
     for key in requested_weights:
+        if isinstance(patents, _CompressedScreening):
+            frame[f"{key}_percentile"] = frame[key].map(patents.percentiles[key])
+            continue
         values = pd.to_numeric(frame[key], errors="coerce")
         grouping = (
             frame["citation_normalization_group"]
@@ -231,7 +237,7 @@ def rank_patents_by_value(patents: list,
     group_sizes: dict[str, int] = {}
     for item in rows:
         group = item["comparability_group"]
-        group_sizes[group] = group_sizes.get(group, 0) + 1
+        group_sizes[group] = group_sizes.get(group, 0) + item.get("_count", 1)
     for item in rows:
         item["comparability_group_size"] = group_sizes[item["comparability_group"]]
         item["comparable_within_group"] = group_sizes[item["comparability_group"]] >= 2
@@ -257,3 +263,63 @@ def rank_patents_by_value(patents: list,
 def compute_patent_strength_index(patent: dict) -> float:
     """单件专利强度指数"""
     return compute_patent_value_score(patent)
+
+
+class _CompressedScreening:
+    def __init__(self, rows, percentiles):
+        self.rows = rows
+        self.percentiles = percentiles
+
+
+def compress_screening(batches, weights, top_n):
+    """All rows of a single adapter with identical dimensions tie under every perturbation.
+
+    Keep the first N by publication number per distinct tuple. Account for discarded
+    ties in group sizes and missingness, and compute percentiles on full frequencies.
+    """
+    from collections import Counter, defaultdict
+    import numpy as np
+    from tools.runtime import ResourceLimitError, checkpoint
+
+    frequencies = {key: Counter() for key in weights}
+    groups = defaultdict(list)
+    counts = Counter()
+    retained = 0
+    for patents in batches:
+        checkpoint()
+        for item in compute_patent_value_indicators(patents).data:
+            key = tuple(item[k] for k in weights)
+            for dimension, value in zip(weights, key):
+                if value is not None:
+                    frequencies[dimension][value] += 1
+            counts[key] += 1
+            rows = groups[key]
+            if len(rows) < top_n or item["patent_number"] < rows[-1]["patent_number"]:
+                rows.append(item)
+                rows.sort(key=lambda d: d["patent_number"])
+                if len(rows) > top_n:
+                    rows.pop()
+                else:
+                    retained += 1
+                    if retained > 32_768:
+                        raise ResourceLimitError("估值分组候选超过内存预算，请缩小范围")
+    percentiles = {}
+    for name, freq in frequencies.items():
+        total = sum(freq.values())
+        before = 0
+        ranks = {}
+        for value, count in sorted(freq.items()):
+            percentile = (before + (count + 1) / 2) / total
+            if name == "patent_age":
+                percentile = 1.0 - percentile + 1.0 / total
+            ranks[value] = float(np.round(percentile, 6))
+            before += count
+        percentiles[name] = ranks
+
+    candidates = []
+    for key, rows in groups.items():
+        for row in rows:
+            row["_count"] = 1
+        rows[-1]["_count"] += counts[key] - len(rows)
+        candidates.extend(rows)
+    return _CompressedScreening(candidates, percentiles)

@@ -111,3 +111,35 @@ it("does not switch sessions while a quick tool result is pending",async()=>{
   await act(async()=>{result.resolve(response({result_type:"dataset_summary",total_patents:1,summary:"Saved A result",result_metadata:{execution_id:"execA"},warnings:[]}));});
   expect(window.localStorage.getItem("patentagent_session_id")).toBe("session_a");
 });
+
+it("bounds mounted messages while switching between older pages and the latest turn", async () => {
+  const f = fixture();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/sessions/session_a" && url.searchParams.has("message_limit")) {
+      const end = Number(url.searchParams.get("before_id") || "91");
+      const start = end - 30;
+      return response({
+        session: { id: "session_a", name: "Session A", dataset_version_id: "version_A" },
+        turns: [], tool_executions: [], before_id: start > 1 ? start : null,
+        messages: Array.from({ length: 30 }, (_, index) => ({
+          id: index + start, role: "user", content: "history-" + (index + start),
+        })),
+      });
+    }
+    return f.defaultFetch(input, init);
+  }));
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "智能分析" }));
+  await screen.findByText("history-90");
+  fireEvent.click(screen.getByText("加载更早的消息"));
+  await screen.findByText("history-31");
+  fireEvent.click(screen.getByText("加载更早的消息"));
+  await screen.findByText("history-1");
+  expect(screen.getAllByText(/^history-\d+$/)).toHaveLength(80);
+  expect(screen.queryByText("history-90")).toBeNull();
+  fireEvent.click(screen.getByText("回到最新消息"));
+  await screen.findByText("history-90");
+  expect(screen.queryByText("history-1")).toBeNull();
+  expect(screen.getAllByText(/^history-\d+$/)).toHaveLength(80);
+});

@@ -259,11 +259,31 @@ def term_reader(stopwords=None, pos_filter=True, min_len=2):
     tagger = _local_tagger() if pos_filter else None
     extra = frozenset(stopwords or ())
 
-    @lru_cache(maxsize=2048)
-    def read(text):
-        return tuple(document_terms(text, extra, pos_filter, min_len, tagger=tagger))
+    @lru_cache(maxsize=1024)
+    def tagged(tokens):
+        return tuple(tagger(list(tokens)))
 
-    return lambda text: read(text) if len(text) <= 2048 else read.__wrapped__(text)
+    def bounded_tagger(words):
+        # Context matters. Never index single words or combine partial sequences.
+        if len(words) <= 128 and sum(map(len, words)) <= 2048:
+            return tagged(tuple(words))
+        return tagger(words)
+
+    def parse(text):
+        return tuple(document_terms(text, extra, pos_filter, min_len,
+                                    tagger=bounded_tagger if tagger is not None else None))
+
+    short = lru_cache(maxsize=16384)(parse)
+    medium = lru_cache(maxsize=512)(parse)
+
+    def read(text):
+        if len(text) <= 256:
+            return short(text)
+        if len(text) <= 2048:
+            return medium(text)
+        return parse(text)
+
+    return read
 
 
 class KeywordStatistics:

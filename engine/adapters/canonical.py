@@ -1,6 +1,6 @@
 """Replayable canonical publication JSONL; no inference of unavailable fields."""
 import json
-from engine.adapters.base import PatentAdapter
+from engine.adapters.base import PatentAdapter, OversizedJsonLine
 from models.patent import PatentRecord
 
 class CanonicalJsonlAdapter(PatentAdapter):
@@ -11,9 +11,11 @@ class CanonicalJsonlAdapter(PatentAdapter):
     def detect(self, filepath):
         if not filepath.endswith((".jsonl", ".ndjson")): return False
         try:
-            with open(filepath, encoding="utf-8") as handle:
+            with self._jsonl_lines(filepath, "utf-8") as handle:
                 item = json.loads(next(line for line in handle if line.strip()))
             return item.get("schema_version") == 4 and "patent_number" in item
+        except OversizedJsonLine:
+            raise
         except (ValueError, OSError, StopIteration, AttributeError): return False
 
     def parse_file(self, filepath):
@@ -21,7 +23,7 @@ class CanonicalJsonlAdapter(PatentAdapter):
 
     def iter_file(self, filepath):
         self._reset_parse_diagnostics()
-        with open(filepath, encoding="utf-8") as handle:
+        with self._jsonl_lines(filepath, "utf-8") as handle:
             for index, line in enumerate(handle, 1):
                 if not line.strip(): continue
                 self.parse_diagnostics["expected"] += 1

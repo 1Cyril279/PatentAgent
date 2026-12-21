@@ -18,9 +18,15 @@ Import patent files, bind a dataset version to a session, and use 26 tools to st
 
 ## Quick start
 
-[Download V3.3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.2) · [Archive verification commands](docs/development/reliability-and-release.md#校验与升级) · [Changelog](CHANGELOG.md)
+[Download V3.4.0](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.4.0) · [Archive verification commands](docs/development/reliability-and-release.md#校验与升级) · [Changelog](CHANGELOG.md)
 
-Before upgrading, stop the services and back up the data directory and SQLite session database. Reinstall dependencies as shown below.
+**macOS (Apple Silicon)** Download `PatentAgent-V3.4.0-macOS-arm64.pkg`, verify the downloads, then install and open PatentAgent from Applications. The package includes the runtime. The workbench opens in your browser. Quit PatentAgent to stop the service. This unsigned, unnotarized package may be blocked by macOS. The source installation below remains available.
+
+**Windows x64** The latest Windows installer is [V3.3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.2). V3.4.0 ships no Windows binary.
+
+V3.4.0 supports batched imports and sharded retrieval. A one-million-record synthetic fixture exercised 200,000 internal citations and 100,000 joint applications. The compact graph requires unique publication numbers and at most one distinct target per record. See the [capacity report](docs/development/million-capacity-acceptance.md) for limits and reproduction steps.
+
+**Source installation** Before upgrading, stop the services and back up the data directory and SQLite session database. Reinstall dependencies as shown below.
 
 Install **Python 3.11–3.13, uv, Node.js 22.x (22.13 or later) or 20.x (20.19 or later), npm, Bash, and curl**. Initial setup needs access to package registries. If you downloaded a source archive, skip the clone step and run the second block from the extracted project root.
 
@@ -106,7 +112,7 @@ The [Glama MCP directory](https://glama.ai/mcp/servers/1Cyril279/PatentAgent) li
 
 To let the agent choose tools based on a question, add a provider in **Settings**, enter the model and endpoint, then select **Save and connect**. With the trend sample bound, ask *Count applications by filing year* and check the actual tool parameters. A remote provider processes the question and the tool results used to answer it. Credentials stay in backend process memory and need to be entered again after a restart.
 
-V3.3.1 exposes **28 MCP tools**. Alongside the 26 tools shared with the web interface and agent, clients can [compare patents and export session reports](docs/mcp-quality.md). The November assessment predates these two additions. From the project root, start the stdio server with the bundled sample dataset.
+V3.4.0 exposes **28 MCP tools**. Alongside the 26 tools shared with the web interface and agent, clients can [compare patents and export session reports](docs/mcp-quality.md). The November assessment predates these two additions. From the project root, start the stdio server with the bundled sample dataset.
 
 ```bash
 MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py

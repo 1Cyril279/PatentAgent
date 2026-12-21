@@ -166,3 +166,59 @@ def build_technology_roadmap(
                    f"{len(key_nodes)} 个关键节点, "
                    f"{len(evolution_paths)} 条演进路径",
     }
+
+
+def annual_batches(storage, top_n):
+    """Count each title once per theme, then keep the best N in stable order."""
+    from collections import Counter, defaultdict
+    from functools import lru_cache
+    from heapq import nsmallest
+    from engine.preprocessing import tokenize_text, filter_stopwords
+    from tools.runtime import checkpoint, ResourceLimitError
+
+    def terms(title):
+        return frozenset(filter_stopwords(tokenize_text(title, min_len=3)))
+
+    cached = lru_cache(maxsize=4096)(terms)
+
+    def records(columns):
+        for frame in storage.iter_batches(columns):
+            checkpoint()
+            years = (pd.to_datetime(frame.date, errors="coerce").dt.year
+                     if "date" in frame else frame.year)
+            names = list(frame)
+            for year, values in zip(years, frame.itertuples(index=False, name=None)):
+                if pd.notna(year):
+                    yield int(year), dict(zip(names, values))
+
+    counts = defaultdict(Counter)
+    size = 0
+    columns = ["year", "date", "title"]
+    for year, row in records(columns):
+        title = "" if pd.isna(row["title"]) else str(row["title"])
+        bucket = counts[year]
+        for term in (cached if len(title) <= 512 else terms)(title):
+            if term not in bucket:
+                size += 256 + 4 * len(term)
+                if size > 384 * 2**20:
+                    raise ResourceLimitError("年度主题词表超过内存预算，请缩小范围")
+            bucket[term] += 1
+    themes = {y: nsmallest(5, c, key=lambda t: (-c[t], t)) for y, c in counts.items()}
+    winners = defaultdict(list)
+    for year, row in records(columns + ["patent_number", "backward_citations", "cited_refs"]):
+        title = str(row["title"])
+        tokens = (cached if len(title) <= 512 else terms)(title)
+        refs = str(row.get("backward_citations", row.get("cited_refs", "")))
+        score = sum(counts[year][t] for t in themes[year] if t in tokens)
+        score += sum(bool(ref.strip()) for ref in refs.split(";"))
+        group = winners[year]
+        key = (-score, str(row["patent_number"]))
+        if len(group) < top_n or key < group[-1][0]:
+            group.append((key, title[:120]))
+            group.sort(key=lambda x: x[0])
+            del group[top_n:]
+    return RoadmapResult(result_type="roadmap", data={
+        y: [{"patent_number": pn, "title": title, "annual_themes": themes[y],
+             "representative_score": -score} for (score, pn), title in winners[y]]
+        for y in sorted(winners)
+    })

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+from weakref import ref
 
 import numpy as np
 import pandas as pd
@@ -137,6 +138,8 @@ class ParquetStore(PatentDataStore):
 
     def _scope_view(self, selected, scope_count):
         scoped = copy(self)
+        # Row positions belong to this specific open generation, including nested views.
+        scoped._index_root = getattr(self, "_index_root", ref(self))
         scoped._df = selected.loc[:, [c for c in selected if c in HOT]]
         scoped._scope_record_count_before_family_dedup = scope_count
         scoped._cached_summary = None
@@ -178,10 +181,12 @@ class ParquetStore(PatentDataStore):
         missing = [c for c in cols if c not in selected]
         if not missing or selected.empty:
             return selected.reindex(columns=cols).copy()
+        from tools.runtime import checkpoint
         ids = selected.index.to_numpy()
         partitions = np.searchsorted(self._ends, ids, side="right")
         chunks = []
         for part, indexes in pd.Series(partitions).groupby(partitions, sort=False).groups.items():
+            checkpoint()
             raw = pd.read_parquet(self._part(part), columns=missing)
             offset = self._ends[part - 1] if part else 0
             piece = raw.iloc[ids[indexes] - offset].copy()
@@ -196,16 +201,51 @@ class ParquetStore(PatentDataStore):
     def iter_batches(self, columns=None, batch_size=8192):
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
+        from tools.runtime import checkpoint
         for start in range(0, self.record_count, batch_size):
+            checkpoint()
             yield self.take_rows(slice(start, start + batch_size), columns)
 
     def estimate_working_mb(self, name, params):
-        width = sum(self._info["memory"].values()) / max(len(self._hashes), 1)
+        # Whole-column projections and bounded batch readers have different peaks.
+        # Citation graph nodes/edges are charged separately by check_graph_budget.
+        projections = {
+            "analyze_country_distribution": ("country",),
+            "analyze_lifecycle": ("year", "month", "publication_date"),
+            "analyze_ipc_distribution": ("year", "ipc", "family_id", "patent_number"),
+            "analyze_patent_valuation": ("patent_number", "publication_numbers", "title",
+                "publication_date", "date", "ipc", "cited_refs", "backward_citations",
+                "family_members", "forward_citations", "source_file"),
+            "analyze_tech_roadmap": ("year", "date", "publication_date", "patent_number",
+                "title", "backward_citations", "cited_refs", "family_id", "family_members",
+                "priority_date", "ipc"),
+            "analyze_citation_network": ("patent_number", "title", "publication_date", "date",
+                "applicants", "ipc", "publication_numbers", "family_members", "cited_refs",
+                "backward_citations"),
+            "analyze_concentration": ("patent_number", "applicants", "ipc", "family_id", "year"),
+            "analyze_co_network": ("applicants", "applicant_canonical_names"),
+        }
+        memory = self._info["memory"]
+        width = sum(memory.get(c, 0) for c in projections.get(name, memory)) / max(len(self._hashes), 1)
+        # Large inputs use a bounded representation or fail before materializing a graph.
+        from engine.citation import compact_graph
+        batched = name == "analyze_co_network" or (
+            compact_graph(self) and name in {
+                "analyze_tech_roadmap", "analyze_patent_valuation", "analyze_citation_network",
+            }
+        )
+        if batched:
+            reserve = 512 if name in {"analyze_co_network", "analyze_tech_roadmap"} else 896
+            return round(reserve + min(8192, self.record_count) * width * 2 / 2**20, 2)
+        full = name in {"analyze_tech_roadmap", "analyze_patent_valuation", "analyze_citation_network",
+                        "analyze_concentration"}
+        rows = self.record_count if full else min(8192, self.record_count)
         per_row = {"analyze_patent_trend": 560, "audit_trend_robustness": 800,
-                   "analyze_ipc_distribution": 720, "analyze_tech_roadmap": 6500,
-                   "analyze_patent_valuation": 6500, "analyze_co_network": 4200}
-        return round((min(8192, self.record_count) * width * 2
-                      + self.record_count * per_row.get(name, 480)) / 2**20, 2)
+                   "analyze_ipc_distribution": 720, "analyze_co_network": 4200,
+                   "analyze_country_distribution": 0, "analyze_lifecycle": 0,
+                   "analyze_tech_roadmap": 0, "analyze_patent_valuation": 0,
+                   "analyze_citation_network": 0}
+        return round((rows * width * 2 + self.record_count * per_row.get(name, 480)) / 2**20, 2)
 
     def get_columns(self, columns):
         if all(c in HOT or c not in self._info["columns"] for c in columns):

@@ -38,24 +38,27 @@ class ValuationTool(Tool):
         from engine.citation import build_citation_graph
         from tools.search_tool import _row_to_pseudo_patent
 
-        df = storage.get_columns(['patent_number', 'publication_numbers', 'title', 'abstract',
+        columns = ['patent_number', 'publication_numbers', 'title',
                                    'publication_date', 'date', 'ipc', 'cited_refs',
                                    'backward_citations',
-                                   'family_members', 'forward_citations', 'source_file'])
-        patents = []
-        for values in df.itertuples(index=False, name=None):
-            row = dict(zip(df.columns, values))
-            patent = _row_to_pseudo_patent(row)
-            patent.source_format = storage.adapter_name or "unknown"
-            patent.source_availability = {
-                "publication_date": _has_value(row.get("publication_date", row.get("date"))),
-                "ipc": _has_value(row.get("ipc")),
-                "backward_citations": _has_value(
-                    row.get("backward_citations", row.get("cited_refs"))
-                ),
-                "family_members": _has_value(row.get("family_members")),
-            }
-            patents.append(patent)
+                                   'family_members', 'forward_citations', 'source_file']
+        def batches():
+            for df in storage.iter_batches(columns):
+                patents = []
+                for values in df.itertuples(index=False, name=None):
+                    row = dict(zip(df.columns, values))
+                    patent = _row_to_pseudo_patent(row)
+                    patent.source_format = storage.adapter_name or "unknown"
+                    patent.source_availability = {
+                        "publication_date": _has_value(row.get("publication_date", row.get("date"))),
+                        "ipc": _has_value(row.get("ipc")),
+                        "backward_citations": _has_value(
+                            row.get("backward_citations", row.get("cited_refs"))
+                        ),
+                        "family_members": _has_value(row.get("family_members")),
+                    }
+                    patents.append(patent)
+                yield patents
 
         # 全量语料直接使用完整内部引证图，不对全体用随机子图评分。
         audit_full = storage.audit()
@@ -70,24 +73,49 @@ class ValuationTool(Tool):
         }
         requested_replication = citation_mode == "replication"
         use_ss = citation_mode != "screening" and all(replication_gates.values())
-        graph = build_citation_graph(patents)
         scoring_weights = dict(DEFAULT_WEIGHTS)
         if not use_ss:
             scoring_weights.pop("shared_specialization", None)
         if family_coverage < 0.5:
             scoring_weights.pop("is_triadic", None)
             scoring_weights.pop("family_size", None)
+        from engine.citation import compact_graph
+        compact = compact_graph(storage)
+        if compact:
+            if use_ss:
+                from tools.runtime import ResourceLimitError
+                raise ResourceLimitError("完整 SS 估值图超过内存预算，请缩小范围")
+            from engine.sparse_citation import sparse_index
+            from engine.valuation import compress_screening
+            order, targets = sparse_index(storage)
+            network_nodes = len(order) + len({v for v in targets.values() if v not in order})
+            network_edges = len(targets)
+            del order, targets
+            patents = compress_screening(batches(), scoring_weights, top_n)
+            graph = None
+        else:
+            patents = [p for batch in batches() for p in batch]
+            graph = build_citation_graph(patents)
+            network_nodes = graph.number_of_nodes()
+            network_edges = graph.number_of_edges()
         ranked = rank_patents_by_value(
             patents, weights=scoring_weights,
             citation_graph=graph if use_ss else None,
         )
+        sensitivity = _ranking_sensitivity(
+            patents, scoring_weights, graph if use_ss else None, ranked, top_n,
+        )
+        low_confidence = sum(item.get("_count", 1) for item in ranked if item["confidence_level"] == "low")
+        incomparable = sum(not item["comparable_within_group"] for item in ranked)
+        for item in ranked[:top_n]:
+            item.pop("_count", None)
         applied_mode = "paper_adapted_replication" if use_ss else "engineering_screening"
         coverage = {
             "publication_date": audit.get("publication_date", 0.0),
             "family_members": audit.get("family_members", 0.0),
             "backward_citations": citation_coverage,
-            "network_nodes": graph.number_of_nodes(),
-            "network_edges": graph.number_of_edges(),
+            "network_nodes": network_nodes,
+            "network_edges": network_edges,
             "internal_edge_resolution_rate": network["edge_resolution_rate"],
             "european_style_share": network["european_style_share"],
         }
@@ -95,7 +123,7 @@ class ValuationTool(Tool):
             result_type="value_indicators", data=ranked[:top_n], coverage=coverage,
             score_label="数据集内相对工程筛查分",
             result_metadata={
-                "population_size": len(df), "sampled": False,
+                "population_size": storage.record_count, "sampled": False,
                 "citation_method_mode": applied_mode,
                 "requested_citation_mode": citation_mode,
                 "replication_gates": replication_gates,
@@ -103,9 +131,7 @@ class ValuationTool(Tool):
                 "ranking_scope": "within_source_and_available_dimension_group",
                 "citation_normalization": "publication_year_by_ipc_subclass",
                 "missing_values_treated_as_zero": False,
-                "sensitivity_analysis": _ranking_sensitivity(
-                    patents, scoring_weights, graph if use_ss else None, ranked, top_n,
-                ),
+                "sensitivity_analysis": sensitivity,
             },
         )
         if not use_ss:
@@ -115,8 +141,6 @@ class ValuationTool(Tool):
         if requested_replication and not use_ss:
             failed = [name for name, passed in replication_gates.items() if not passed]
             result.warnings.append("论文适配复现请求已降级，未通过门禁: " + ", ".join(failed))
-        low_confidence = sum(item["confidence_level"] == "low" for item in ranked)
-        incomparable = sum(not item["comparable_within_group"] for item in ranked)
         if low_confidence:
             result.warnings.append(
                 f"{low_confidence} 件记录可用评分权重低于 60%，请结合分数区间而非点估计解读。"
@@ -161,7 +185,7 @@ def _ranking_sensitivity(patents, weights, graph, baseline, top_n: int) -> dict:
         "scenarios": scenarios,
         "missingness": {
             "records_with_missing_dimensions": sum(
-                bool(item.get("missing_dimensions")) for item in baseline
+                item.get("_count", 1) for item in baseline if item.get("missing_dimensions")
             ),
             "minimum_available_weight_ratio": min(
                 (item.get("available_weight_ratio", 0.0) for item in baseline),

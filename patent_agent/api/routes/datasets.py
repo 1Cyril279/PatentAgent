@@ -288,10 +288,28 @@ def _stage_directory(path, source, check):
     from engine.adapters.importer import PatentDatasetImporter
     check()
     source.mkdir(parents=True, exist_ok=False)
+    if (path / "patentagent-import.json").is_symlink():
+        raise ValueError("导入清单不能是符号链接")
     manifest = PatentDatasetImporter._load_manifest(path)
+    # _file_specs resolves paths and skips missing entries for legacy imports.
+    # A managed directory must be complete and portable before it is copied.
+    if manifest:
+        for item in manifest.files:
+            check()
+            rel = Path(item.path)
+            candidate = path / rel
+            if (rel.is_absolute() or any(part.startswith(".") for part in rel.parts)
+                    or candidate.resolve() != candidate):
+                raise ValueError("导入清单包含不安全的来源路径")
+            if rel.suffix.lower() not in _ALLOWED_EXTENSIONS:
+                raise ValueError("导入清单包含不支持的文件类型")
+            if not candidate.is_file():
+                raise ValueError("导入清单所列文件缺失")
     paths = [item[0] for item in PatentDatasetImporter()._file_specs(path, manifest, "auto")]
     paths.extend(path / name for name in ("patentagent-import.json", "manifest.json")
                  if (path / name).is_file())
+    inputs = []
+    required = 0
     for src in dict.fromkeys(paths):
         check()
         if src.suffix.lower() not in _ALLOWED_EXTENSIONS:
@@ -299,6 +317,12 @@ def _stage_directory(path, source, check):
         rel = src.relative_to(path)
         if src.resolve() != src or any(part.startswith(".") for part in rel.parts):
             raise ValueError("目录包含不安全的来源路径")
+        required += src.stat().st_size
+        inputs.append((src, rel))
+    if shutil.disk_usage(source).free < required:
+        raise ValueError("磁盘空间不足，无法暂存导入目录")
+    for src, rel in inputs:
+        check()
         dest = source / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         with src.open("rb") as reader, dest.open("xb") as writer:
@@ -316,6 +340,22 @@ async def _directory_worker(container, path, stage, ident, dataset_id, source_fo
         if cancel.is_set():
             raise InterruptedError("已取消目录导入")
 
+    async def run_stage(func, *args):
+        # Cancelling the awaiter cannot stop an active filesystem thread.
+        worker = asyncio.create_task(asyncio.to_thread(func, *args))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancel.set()
+            while not worker.done():
+                try:
+                    await asyncio.wait({worker})
+                except asyncio.CancelledError:
+                    continue
+            if not worker.cancelled():
+                worker.exception()  # Consume cooperative InterruptedError before propagating cancellation.
+            raise
+
     async def progress(step, percentage):
         job = await repo.get_import(ident)
         await repo.update_import(ident, status="parsing",
@@ -325,17 +365,25 @@ async def _directory_worker(container, path, stage, ident, dataset_id, source_fo
         async with container.directory_slot:
             check()
             await progress("copying", 5)
-            await asyncio.to_thread(_stage_directory, path, source, check)
+            await run_stage(_stage_directory, path, source, check)
             await progress("parsing", 20)
             service = container.dataset_service or DatasetImportService()
-            store = await asyncio.to_thread(service.load_columnar, str(source), source_format, check)
+            store = await run_stage(service.load_columnar, str(source), source_format, check)
             if store.is_empty and not store._import_report.get("application_evidence"):
                 raise ValueError("没有可发布的记录，请检查数据格式")
             await progress("verifying", 85)
-            await asyncio.to_thread(store.snapshot)
+            await run_stage(store.snapshot)
             check()
             container.directory_jobs.pop(ident, None)
             await publish_dataset(container, store, source, dataset_id, path.name, ident)
+    except asyncio.CancelledError:
+        # Once publication starts, leave its commit outcome to the publication service.
+        if ident in container.directory_jobs:
+            cancel.set()
+            await repo.update_import(ident, status="failed", error="已取消目录导入",
+                                     error_category="cancelled",
+                                     metrics_json={"dataset_id": dataset_id, "stage": "failed", "progress": 100})
+        raise
     except Exception as exc:
         if (await repo.get_import(ident))["status"] != "completed":
             await repo.update_import(ident, status="failed", error=str(exc)[:500],

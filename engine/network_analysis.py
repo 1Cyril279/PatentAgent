@@ -10,18 +10,31 @@ from models.analysis_results import CoOccurrenceResult, NetworkResult
 
 def compute_co_occurrence(df: pd.DataFrame) -> CoOccurrenceResult:
     """申请人合作共现边权重"""
+    return aggregate_co_occurrence([df["applicants"]])[0]
+
+
+def aggregate_co_occurrence(columns):
     from math import comb
-    from tools.runtime import ResourceLimitError
-    pairs = sum(comb(sum(bool(a.strip()) for a in apps.split(";")), 2)
-                for apps in df["applicants"].dropna())
-    if pairs > 1_000_000:
-        raise ResourceLimitError(f"合作网络需展开 {pairs:,} 对，超过 100 万对预算，请缩小范围")
+    from tools.runtime import ResourceLimitError, checkpoint
     edge_weights = Counter()
-    for apps in df['applicants'].dropna():
-        app_list = [a.strip() for a in apps.split(';') if a.strip()]
-        if len(app_list) >= 2:
-            for combo in combinations(sorted(app_list), 2):
-                edge_weights[combo] += 1
+    pairs = multi = total = size = 0
+    for column in columns:
+        checkpoint()
+        for apps in column.dropna():
+            total += 1
+            if ";" not in apps:
+                continue
+            multi += 1
+            names = sorted(a.strip() for a in apps.split(";") if a.strip())
+            pairs += comb(len(names), 2)
+            if pairs > 1_000_000:
+                raise ResourceLimitError(f"合作网络需展开 {pairs:,} 对，超过 100 万对预算，请缩小范围")
+            for edge in combinations(names, 2):
+                if edge not in edge_weights:
+                    size += 2048 + 4 * (len(edge[0]) + len(edge[1]))
+                    if size > 384 * 2**20:
+                        raise ResourceLimitError("合作网络唯一边输出超过内存预算，请缩小范围")
+                edge_weights[edge] += 1
 
     edges = [
         {"source": src, "target": tgt, "weight": w}
@@ -35,7 +48,7 @@ def compute_co_occurrence(df: pd.DataFrame) -> CoOccurrenceResult:
         edges=edges,
         node_count=node_count,
         edge_count=len(edges),
-    )
+    ), multi, total
 
 
 def compute_co_inventor_network(df: pd.DataFrame) -> NetworkResult:

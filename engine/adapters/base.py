@@ -11,6 +11,7 @@ import logging
 import os
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
@@ -19,6 +20,24 @@ import pandas as pd
 from models.patent import FullPatent
 
 logger = logging.getLogger(__name__)
+
+
+MAX_MANAGED_JSONL_BYTES = 32 * 2**20
+
+
+class OversizedJsonLine(ValueError):
+    """A hard failure even when the line is encountered during detection."""
+
+
+def _bounded_lines(handle, encoding):
+    index = 0
+    while raw := handle.readline(MAX_MANAGED_JSONL_BYTES + 1):
+        index += 1
+        if len(raw) > MAX_MANAGED_JSONL_BYTES:
+            raise OversizedJsonLine(
+                f"JSONL 第 {index} 行超过 {MAX_MANAGED_JSONL_BYTES} 字节上限，请拆分原文"
+            )
+        yield raw.decode(encoding if index == 1 else "utf-8")
 
 
 class PatentAdapter(ABC):
@@ -37,6 +56,17 @@ class PatentAdapter(ABC):
     name: str = ""
     display_name: str = ""
     version: str = "1.0"
+
+    _managed_import = False
+
+    @contextmanager
+    def _jsonl_lines(self, filepath, encoding):
+        if self._managed_import:
+            with open(filepath, "rb") as handle:
+                yield _bounded_lines(handle, encoding)
+        else:
+            with open(filepath, "r", encoding=encoding) as handle:
+                yield handle
 
     def _reset_parse_diagnostics(self) -> None:
         self.parse_diagnostics = {

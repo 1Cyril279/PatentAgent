@@ -2,7 +2,7 @@
 
 from tools.base import Tool, tool_registry
 from storage.datastore import PatentDataStore
-from engine import country_analysis
+from collections import Counter
 from models.analysis_results import CountryDistResult
 
 
@@ -18,8 +18,13 @@ class CountryTool(Tool):
     evidence_level = "descriptive_statistics"
 
     async def execute(self, storage: PatentDataStore) -> CountryDistResult:
-        df = storage.get_columns(['country'])
-        result = country_analysis.compute_country_distribution(df)
+        counts = Counter()
+        for batch in storage.iter_batches(["country"]):
+            if "country" in batch:
+                counts.update(batch.country.value_counts(sort=False).to_dict())
+        result = CountryDistResult(result_type="country_distribution", data=[
+            {"country": name, "count": int(n)} for name, n in counts.most_common()
+        ])
         result.summary = f"主公开号首次公开局分布包含 {len(result.data)} 个局；该分布不是同族市场覆盖。"
         result.result_metadata["geography_semantics"] = "first_publication_office"
         if not storage.has_field("family_members"):

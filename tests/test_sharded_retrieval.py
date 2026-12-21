@@ -102,3 +102,50 @@ def test_read_details_preserves_legacy_order_without_expanding_store():
     assert asyncio.run(read(DiskView(rows), patent_numbers=numbers)) == asyncio.run(
         read(PatentDataStore(rows), patent_numbers=numbers),
     )
+
+
+def test_scoped_index_retry_rebinds_to_new_view(tmp_path, monkeypatch):
+    import gc
+    import weakref
+    from storage.columnar import ParquetStore
+
+    root = ParquetStore.build(tmp_path, [corpus(100)], "synthetic_benchmark", {})
+    old = root.filtered_by_scope({"ipc_prefixes": ["H01M"]})
+    started, release = Event(), Event()
+    original = search_tool._build_searcher
+    builds = []
+
+    def blocked(*args):
+        builds.append(1)
+        started.set()
+        assert release.wait(5)
+        return original(*args)
+
+    monkeypatch.setattr(search_tool, "_build_searcher", blocked)
+    monkeypatch.setattr(search_tool, "_BACKGROUND_THRESHOLD", 1)
+    monkeypatch.setattr(search_tool, "_WAIT_SECONDS", 0)
+    try:
+        with pytest.raises(ResourceLimitError, match="索引构建进度"):
+            search_tool._get_searcher(old)
+        assert started.wait(3)
+    finally:
+        release.set()
+    view = root.filtered_by_scope({"ipc_prefixes": ["H01M"]})
+    recovered = search_tool.prepare_lexical_index(view)
+    old_ref = weakref.ref(old)
+    del old
+    search_tool._index_worker.submit(lambda: None).result()
+    gc.collect()
+    assert old_ref() is None
+    assert recovered.hybrid_search("ceramic battery")
+    assert len(builds) == 1
+    reverse = view._scope_view(view._df.iloc[::-1], view.record_count)
+    search_tool.prepare_lexical_index(reverse)
+    search_tool._get_searcher(view, cpc=("H01",), wait_ready=True)
+    other = ParquetStore.open(tmp_path, root._import_report)
+    search_tool.prepare_lexical_index(other.filtered_by_scope({"ipc_prefixes": ["H01M"]}))
+    assert len(builds) == 4
+    root_ref = weakref.ref(root)
+    del root
+    gc.collect()
+    assert root_ref() is None

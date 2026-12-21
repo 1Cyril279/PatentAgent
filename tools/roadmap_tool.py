@@ -31,12 +31,6 @@ class RoadmapTool(Tool):
 
     async def execute(self, storage: PatentDataStore,
                       top_n_per_year: int = 3) -> RoadmapResult:
-        df = storage.get_columns([
-            'year', 'date', 'publication_date', 'patent_number', 'title',
-            'backward_citations', 'cited_refs', 'family_id', 'family_members',
-            'priority_date', 'ipc',
-        ])
-        result = roadmap.compute_roadmap_data(df, top_n_per_year=top_n_per_year)
         audit = storage.audit()["internal_citation_network"]
         route_gate = {
             "internal_edge_resolution_rate": audit["edge_resolution_rate"],
@@ -48,9 +42,21 @@ class RoadmapTool(Tool):
             and route_gate["family_id_coverage"] >= .5
             and route_gate["priority_date_coverage"] >= .8
         )
-        route = _family_citation_route(df) if route_enabled else {
-            "nodes": [], "edges": [], "main_paths": [], "anomalous_edges": [],
-        }
+        if route_enabled:
+            from engine.citation import compact_graph
+            if compact_graph(storage):
+                from tools.runtime import ResourceLimitError
+                raise ResourceLimitError("完整同族路线图超过内存预算，请缩小范围")
+            df = storage.get_columns([
+                'year', 'date', 'publication_date', 'patent_number', 'title',
+                'backward_citations', 'cited_refs', 'family_id', 'family_members',
+                'priority_date', 'ipc',
+            ])
+            result = roadmap.compute_roadmap_data(df, top_n_per_year=top_n_per_year)
+            route = _family_citation_route(df)
+        else:
+            result = roadmap.annual_batches(storage, top_n_per_year)
+            route = {"nodes": [], "edges": [], "main_paths": [], "anomalous_edges": []}
         result.result_metadata.update({
             "capability_name": (
                 "family_citation_route_draft" if route_enabled

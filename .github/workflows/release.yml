@@ -4,7 +4,8 @@ on:
   push:
     branches: ["main"]
     paths: ["docs/releases/V3.3.2.md"]
-    tags: ["V*"]
+    # V3.4.0 ships a separately verified macOS package and source archive.
+    tags: ["V*", "!V3.4.0"]
 
 permissions:
   contents: write

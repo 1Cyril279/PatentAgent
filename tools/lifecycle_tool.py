@@ -17,8 +17,23 @@ class LifecycleTool(Tool):
     evidence_level = "descriptive_statistics"
 
     async def execute(self, storage: PatentDataStore) -> SCurveResult:
-        df = storage.get_columns(['year', 'month', 'publication_date'])
-        yearly = df.groupby('year').size().reset_index(name='count').sort_values('year')
+        from collections import Counter
+        import pandas as pd
+        counts = Counter()
+        months = set()
+        latest = None
+        for batch in storage.iter_batches(["year", "month", "publication_date"]):
+            counts.update(batch.year.value_counts(sort=False).to_dict())
+            if "month" in batch:
+                months.update(batch[["year", "month"]].dropna().drop_duplicates()
+                              .itertuples(index=False, name=None))
+            if "publication_date" in batch:
+                date = pd.to_datetime(batch.publication_date, errors="coerce").max()
+                if pd.notna(date) and (latest is None or date > latest):
+                    latest = date
+        df = pd.DataFrame(sorted(months), columns=["year", "month"])
+        df["publication_date"] = latest
+        yearly = pd.DataFrame(sorted(counts.items()), columns=["year", "count"])
         result = lifecycle.fit_logistic_curve(yearly)
         result.summary = "按公开日期统计年度公开量、累计公开量与同比变化；不输出生命周期阶段判定。"
         result.result_metadata["date_semantics"] = "publication_date"

@@ -1,6 +1,8 @@
 """Tool: stable lexical retrieval plus an explicit multilingual beta mode."""
 
+import hashlib
 import json
+from copy import copy
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from threading import BoundedSemaphore, Lock
@@ -316,9 +318,15 @@ class _PendingIndex:
 
 def _get_searcher(storage: PatentDataStore, mode: str = "lexical", *, cpc=None, wait_ready=False):
     """Share construction within one exact store/view. Never pin a disposable view."""
-    key = mode, cpc
+    root_ref = getattr(storage, "_index_root", None)
+    root = root_ref() if mode == "lexical" and root_ref is not None else None
+    # Fingerprints describe content, but shard positions also depend on row order.
+    rows = None
+    if root is not None:
+        rows = hashlib.sha256(storage._df.index.to_numpy(dtype="int64").tobytes()).digest()
+    key = mode, cpc, rows
     with _index_lock:
-        cached = _searcher_cache.setdefault(storage, OrderedDict())
+        cached = _searcher_cache.setdefault(root if root is not None else storage, OrderedDict())
         pending = cached.get(key)
         owner = pending is None
         if owner:
@@ -362,7 +370,12 @@ def _get_searcher(storage: PatentDataStore, mode: str = "lexical", *, cpc=None, 
         if not wait_ready and time.monotonic() >= deadline:
             raise ResourceLimitError(f"后台词法索引构建进度 {pending.progress}%，请在完成后重试")
         wait([pending.future], timeout=.25)
-    return pending.future.result()
+    searcher = pending.future.result()
+    if root is not None:
+        # Share the immutable model and shard files, never the old view's weak proxy.
+        searcher = copy(searcher)
+        searcher.store = proxy(storage)
+    return searcher
 
 
 def prepare_lexical_index(store):

@@ -17,22 +17,11 @@ class NetworkTool(Tool):
     evidence_level = "descriptive_network"
 
     async def execute(self, storage: PatentDataStore) -> CoOccurrenceResult:
-        df = storage.get_columns(['applicants', 'applicant_canonical_names'])
-        if 'applicant_canonical_names' in df.columns:
-            df = df.assign(applicants=df['applicant_canonical_names'])
-        result = network_analysis.compute_co_occurrence(df)
-
+        columns = (df.get("applicant_canonical_names", df["applicants"])
+                   for df in storage.iter_batches(["applicants", "applicant_canonical_names"]))
+        result, multi, total = network_analysis.aggregate_co_occurrence(columns)
         if not result.edges:
-            # 统计单一/多申请人比例，给出有意义的提示
-            multi = 0
-            single = 0
-            for apps in df['applicants'].dropna():
-                if ';' in apps:
-                    multi += 1
-                else:
-                    single += 1
-            total = multi + single if (multi + single) > 0 else 1
-            pct = multi / total * 100
+            pct = multi / max(1, total) * 100
             result.warnings.append(
                 f"仅 {multi:,} 件（{pct:.1f}%）记录含多个申请人，合作网络证据不足。"
             )

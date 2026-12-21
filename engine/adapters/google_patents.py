@@ -7,7 +7,7 @@ import json
 import os
 from typing import Any
 
-from engine.adapters.base import PatentAdapter
+from engine.adapters.base import PatentAdapter, OversizedJsonLine
 from engine.adapters.common import iso_date, normalized_document_number, split_publication_number, stable_unique
 from models.patent import (
     Citation, Classification, DataSource, FieldProvenance, LocalizedText,
@@ -27,7 +27,7 @@ class GooglePatentsExportAdapter(PatentAdapter):
         if not filepath.lower().endswith((".jsonl", ".ndjson")):
             return False
         try:
-            with open(filepath, "r", encoding="utf-8-sig") as handle:
+            with self._jsonl_lines(filepath, "utf-8-sig") as handle:
                 first = next((line for line in handle if line.strip()), "")
             payload = json.loads(first)
             return "publication_number" in payload and any(
@@ -35,6 +35,8 @@ class GooglePatentsExportAdapter(PatentAdapter):
                     "title_localized", "abstract_localized", "family_id", "cpc",
                 )
             )
+        except OversizedJsonLine:
+            raise
         except (OSError, ValueError):
             return False
 
@@ -43,7 +45,7 @@ class GooglePatentsExportAdapter(PatentAdapter):
 
     def iter_file(self, filepath):
         self._reset_parse_diagnostics()
-        with open(filepath, "r", encoding="utf-8-sig") as handle:
+        with self._jsonl_lines(filepath, "utf-8-sig") as handle:
             for line_number, line in enumerate(handle, 1):
                 if not line.strip():
                     continue

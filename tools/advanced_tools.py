@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 from collections import Counter, defaultdict
+from contextlib import closing
 from functools import lru_cache
 from itertools import combinations
 from tools.runtime import ResourceLimitError, checkpoint
 from datetime import datetime, timedelta, timezone
 import hashlib
+import heapq
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -81,6 +87,81 @@ def _party_names(row: pd.Series, entity_type: str) -> list[tuple[str, str, str]]
     return [(item.entity_id, item.canonical_name, item.original_name) for item in resolved]
 
 
+_ENTITY_MEMORY_LIMIT = 16_384
+
+
+def _resolved_parties(record, entity_type, parents):
+    for entity_id, canonical, alias in _party_names(record, entity_type):
+        name = parents.get(entity_id.casefold()) or parents.get(canonical.casefold())
+        if name:
+            entity_id = "parent:" + hashlib.sha256(name.casefold().encode()).hexdigest()[:20]
+        yield entity_id, name or canonical, alias, name
+
+
+def _disk_leaders(storage, columns, entity_type, parents, metric, top_n):
+    """Rank on disk in original encounter order, never truncate local partitions."""
+    def space(folder):
+        if shutil.disk_usage(folder).free < 32 * 2**20:
+            raise ResourceLimitError("主体排名临时磁盘空间不足，请释放空间后重试")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="pa-entities-") as folder:
+            space(folder)
+            with closing(sqlite3.connect(Path(folder) / "rank.sqlite")) as db:
+                # Private disposable scratch table, never used for published evidence.
+                db.executescript("""
+                    PRAGMA journal_mode=OFF;
+                    PRAGMA temp_store=FILE;
+                    PRAGMA cache_size=-8192;
+                    CREATE TABLE totals(id TEXT UNIQUE, name TEXT, score INTEGER);
+                    CREATE TABLE seen(id TEXT, value TEXT, PRIMARY KEY(id,value)) WITHOUT ROWID;
+                """)
+                unique = metric in {"publications", "families"}
+                for i, record in enumerate(_rows(storage, columns)):
+                    if i % 4096 == 0:
+                        checkpoint()
+                        space(folder)
+                    key = str(record.get("patent_number", ""))
+                    if metric == "families":
+                        key = str(record.get("family_id", "") or key)
+                    amount = 1
+                    if metric == "grants":
+                        amount = int(bool(str(record.get("grant_date", "")).strip()))
+                    elif metric == "citations":
+                        amount = len(_values(record.get("forward_citations")))
+                    counted = set()
+                    for ident, name, _, _ in _resolved_parties(record, entity_type, parents):
+                        if ident in counted:
+                            continue
+                        counted.add(ident)
+                        if unique and not db.execute(
+                            "INSERT OR IGNORE INTO seen VALUES (?,?)", (ident, key)
+                        ).rowcount:
+                            continue
+                        db.execute(
+                            "INSERT INTO totals VALUES (?,?,?) ON CONFLICT(id) "
+                            "DO UPDATE SET score=score+excluded.score", (ident, name, amount)
+                        )
+
+                def interrupt():
+                    try:
+                        checkpoint()
+                    except asyncio.CancelledError:
+                        return 1
+                    return 0
+
+                db.set_progress_handler(interrupt, 32768)
+                winners = db.execute(
+                    "SELECT id FROM totals ORDER BY score DESC, name, rowid LIMIT ?", (top_n,)
+                ).fetchall()
+                return {row[0] for row in winners}
+    except (OSError, sqlite3.Error) as exc:
+        checkpoint()
+        if getattr(exc, "errno", None) == errno.ENOSPC or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+            raise ResourceLimitError("主体排名临时磁盘空间不足，请释放空间后重试") from exc
+        raise
+
+
 class EntityPortfolioTool(Tool):
     name = "analyze_entity_portfolio"
     description = "按规范化申请人、受让人、当前权利人或发明人统计组合排名、年度公开趋势与 IPC 构成。"
@@ -125,47 +206,62 @@ class EntityPortfolioTool(Tool):
             ).strip()
             if parent_name and child:
                 parent_map[child.casefold()] = parent_name
-        rows: dict[str, dict] = {}
-        unresolved = 0
-        for record in _rows(storage, columns):
-            parties = _party_names(record, entity_type)
-            if not parties:
-                unresolved += 1
-                continue
-            family_key = str(record.get("family_id", "") or record.get("patent_number", ""))
-            year = _year(record.get("publication_date", record.get("date")))
-            ipc = sorted({code[:4].upper() for code in _values(record.get("ipc")) if len(code) >= 4})
-            seen_record_entities = set()
-            for entity_id, canonical, alias in parties:
-                parent_name = (
-                    parent_map.get(entity_id.casefold()) or
-                    parent_map.get(canonical.casefold())
-                ) if group_by_parent else None
-                resolved_id = (
-                    "parent:" + hashlib.sha256(parent_name.casefold().encode()).hexdigest()[:20]
-                    if parent_name else entity_id
-                )
-                item = rows.setdefault(resolved_id, {
-                    "entity_id": resolved_id,
-                    "canonical_name": parent_name or canonical,
-                    "aliases": set(), "record_ids": set(), "families": set(),
-                    "grants": 0, "citations": 0, "yearly": Counter(), "ipc": Counter(),
-                    "parent_group": parent_name,
-                })
-                item["aliases"].add(alias)
-                if resolved_id in seen_record_entities:
+        parents = parent_map if group_by_parent else {}
+
+        def aggregate(selected=None):
+            rows: dict[str, dict] = {}
+            unresolved = 0
+            for record in _rows(storage, columns):
+                parties = list(_resolved_parties(record, entity_type, parents))
+                if not parties:
+                    unresolved += 1
                     continue
-                seen_record_entities.add(resolved_id)
-                item["record_ids"].add(str(record.get("patent_number", "")))
-                item["families"].add(family_key)
-                item["grants"] += bool(str(record.get("grant_date", "")).strip())
-                item["citations"] += len(_values(record.get("forward_citations")))
-                if year:
-                    item["yearly"][year] += 1
-                item["ipc"].update(ipc)
+                if selected is not None:
+                    parties = [party for party in parties if party[0] in selected]
+                    if not parties:
+                        continue
+                family_key = str(record.get("family_id", "") or record.get("patent_number", ""))
+                year = _year(record.get("publication_date", record.get("date")))
+                ipc = sorted({code[:4].upper() for code in _values(record.get("ipc")) if len(code) >= 4})
+                seen_record_entities = set()
+                for resolved_id, canonical, alias, parent_name in parties:
+                    if selected is None and len(rows) >= _ENTITY_MEMORY_LIMIT and resolved_id not in rows:
+                        return None, 0
+                    item = rows.setdefault(resolved_id, {
+                        "entity_id": resolved_id,
+                        "canonical_name": parent_name or canonical,
+                        "aliases": set(), "record_ids": set(), "families": set(),
+                        "grants": 0, "citations": 0, "yearly": Counter(), "ipc": Counter(),
+                        "parent_group": parent_name,
+                    })
+                    item["aliases"].add(alias)
+                    if resolved_id in seen_record_entities:
+                        continue
+                    seen_record_entities.add(resolved_id)
+                    item["record_ids"].add(str(record.get("patent_number", "")))
+                    item["families"].add(family_key)
+                    item["grants"] += bool(str(record.get("grant_date", "")).strip())
+                    item["citations"] += len(_values(record.get("forward_citations")))
+                    if year:
+                        item["yearly"][year] += 1
+                    item["ipc"].update(ipc)
+            return rows, unresolved
+
+        rows, unresolved = aggregate()
+        if rows is None:
+            selected = _disk_leaders(storage, columns, entity_type, parents, metric, top_n)
+            rows, unresolved = aggregate(selected)
         metric_key = {"publications": "record_count", "families": "family_count", "grants": "grant_count", "citations": "forward_citation_count"}[metric]
         output = []
-        for item in rows.values():
+        # Rank complete global counts before rendering aliases or IPC evidence.
+        def rank(item):
+            value = {"publications": len(item["record_ids"]), "families": len(item["families"]),
+                     "grants": item["grants"], "citations": item["citations"]}[metric]
+            return -value, item["canonical_name"]
+
+        winners = heapq.nsmallest(top_n, rows.values(), key=rank)
+        rows.clear()
+        for item in winners:
             rendered = {
                 "entity_id": item["entity_id"], "canonical_name": item["canonical_name"],
                 "aliases": sorted(item["aliases"]), "record_count": len(item["record_ids"]),
@@ -177,7 +273,6 @@ class EntityPortfolioTool(Tool):
             }
             rendered["metric_value"] = rendered[metric_key]
             output.append(rendered)
-        output.sort(key=lambda item: (-item["metric_value"], item["canonical_name"]))
         warnings = []
         if group_by_parent and not parent_map:
             warnings.append("未提供 reviewed=true 的母子公司映射，group_by_parent 未执行；结果保持法律实体粒度。")
@@ -241,10 +336,16 @@ def _bootstrap(df, dimension, repetitions, seed):
     samples = []
     for _ in range(repetitions):
         checkpoint()
-        draws = rng.integers(0, len(df), len(df))
-        totals = np.bincount(draws, minlength=len(df)) @ weights
-        total = totals.sum()
-        samples.append(round(float(np.sum((totals / total) ** 2)), 6) if total else 0.0)
+        frequencies = np.zeros(len(df), dtype=np.int64)
+        for start in range(0, len(df), 65536):
+            checkpoint()
+            draws = rng.integers(0, len(df), min(65536, len(df) - start))
+            np.add.at(frequencies, draws, 1)
+        totals = frequencies @ weights
+        values = totals[totals > 0]
+        # Preserve the legacy reduction order at six-decimal rounding boundaries.
+        shares = np.sort(values / values.sum())[::-1] if len(values) else values
+        samples.append(round(float(np.sum(shares ** 2)), 6))
     return [round(float(np.quantile(samples, q)), 6) for q in (.025, .975)]
 
 
@@ -327,41 +428,66 @@ class CitationNetworkTool(Tool):
         import networkx as nx
         from engine.citation import build_citation_graph, compute_technology_cycle_time, find_key_patents
         from tools.search_tool import _row_to_pseudo_patent
-        columns = ["patent_number", "title", "publication_date", "date", "applicants", "ipc",
-                   "publication_numbers", "family_members", "cited_refs", "backward_citations"]
-        rows = list(_rows(storage, columns))
-        patents = [_row_to_pseudo_patent(row) for row in rows]
-        graph = build_citation_graph(patents)
-        known = {p.patent_number for p in patents}
-        internal_edges = [(u, v) for u, v in graph.edges() if u in known and v in known]
-        external_edges = [(u, v) for u, v in graph.edges() if v not in known]
         audit = storage.audit()["internal_citation_network"]
-        internal_graph = graph.subgraph(known).copy()
-        key_patents = find_key_patents(internal_graph, top_k=top_n)
-        coupling: Counter = Counter()
-        co_citation: Counter = Counter()
-        refs_by_patent = {node: set(graph.successors(node)) for node in known if node in graph}
-        cited_by: defaultdict[str, set] = defaultdict(set)
-        for source, refs in refs_by_patent.items():
-            for ref in refs:
-                cited_by[ref].add(source)
-        pairs = sum(math.comb(len(group), 2) for groups in (cited_by, refs_by_patent)
-                    for group in groups.values())
-        if pairs > 2_000_000:
-            raise ResourceLimitError(f"共引和耦合需处理 {pairs:,} 对，超过 200 万对预算，请缩小范围")
-        for groups, output in ((cited_by, coupling), (refs_by_patent, co_citation)):
-            for group in groups.values():
-                checkpoint()
-                output.update(combinations(sorted(group), 2))
-        path_allowed = audit["edge_resolution_rate"] >= .2 and len(internal_edges) >= 2
-        row_by_number = {}
-        for row in rows:
-            row_by_number[str(row.get("patent_number", ""))] = row
+        from engine.citation import compact_graph
+        if compact_graph(storage):
+            from engine.sparse_citation import analyze_sparse
+            (key_patents, internal_edges, external_count, participants, coupling, co_citation,
+             path_allowed, key_paths, path_warning, cycle, row_for) = analyze_sparse(storage, top_n, audit)
+            known_count = storage.record_count
+        else:
+            columns = ["patent_number", "title", "publication_date", "date", "applicants", "ipc",
+                       "publication_numbers", "family_members", "cited_refs", "backward_citations"]
+            row_by_number = {}
+            patents = []
+            for row in _rows(storage, columns):
+                patent = _row_to_pseudo_patent(row)
+                patents.append(patent)
+                row_by_number[patent.patent_number] = {
+                    key: row.get(key, "") for key in ("applicants", "ipc", "publication_date")
+                }
+            graph = build_citation_graph(patents)
+            known = {p.patent_number for p in patents}
+            internal_edges = [(u, v) for u, v in graph.edges() if u in known and v in known]
+            external_edges = [(u, v) for u, v in graph.edges() if v not in known]
+            coupling: Counter = Counter()
+            co_citation: Counter = Counter()
+            refs_by_patent = {node: set(graph.successors(node)) for node in known if node in graph}
+            cited_by: defaultdict[str, set] = defaultdict(set)
+            for source, refs in refs_by_patent.items():
+                for ref in refs:
+                    cited_by[ref].add(source)
+            pairs = sum(math.comb(len(group), 2) for groups in (cited_by, refs_by_patent)
+                        for group in groups.values())
+            if pairs > 2_000_000:
+                raise ResourceLimitError(f"共引和耦合需处理 {pairs:,} 对，超过 200 万对预算，请缩小范围")
+            internal_graph = graph.subgraph(known).copy()
+            key_patents = find_key_patents(internal_graph, top_k=top_n)
+            for groups, output in ((cited_by, coupling), (refs_by_patent, co_citation)):
+                for group in groups.values():
+                    checkpoint()
+                    output.update(combinations(sorted(group), 2))
+            path_allowed = audit["edge_resolution_rate"] >= .2 and len(internal_edges) >= 2
+            key_paths = []
+            path_warning = ""
+            if path_allowed and nx.is_directed_acyclic_graph(internal_graph):
+                path = nx.algorithms.dag.dag_longest_path(internal_graph)
+                if len(path) >= 2:
+                    key_paths.append({"method": "dag_longest_path", "patent_numbers": path})
+            elif path_allowed:
+                path_warning = "内部网络含环，未将任意破环结果包装为关键路径。"
+            external_count = len(external_edges)
+            participants = sum(bool(refs) for refs in refs_by_patent.values())
+            known_count = len(known)
+            cycle = compute_technology_cycle_time(internal_graph)
+            row_for = row_by_number.__getitem__
         self_citations = 0
         by_applicant, by_office, by_ipc = Counter(), Counter(), Counter()
         citation_ages = []
-        for citing, cited in internal_edges:
-            source_row, target_row = row_by_number[citing], row_by_number[cited]
+        for i, (citing, cited) in enumerate(internal_edges):
+            if not i % 8192:
+                checkpoint()
+            source_row, target_row = row_for(citing), row_for(cited)
             source_entities = {item[0] for item in _party_names(source_row, "applicant")}
             target_entities = {item[0] for item in _party_names(target_row, "applicant")}
             if source_entities & target_entities:
@@ -372,23 +498,15 @@ class CitationNetworkTool(Tool):
             citing_year, cited_year = _year(source_row.get("publication_date")), _year(target_row.get("publication_date"))
             if citing_year and cited_year and citing_year >= cited_year:
                 citation_ages.append(citing_year - cited_year)
-        key_paths = []
-        path_warning = ""
-        if path_allowed and nx.is_directed_acyclic_graph(internal_graph):
-            path = nx.algorithms.dag.dag_longest_path(internal_graph)
-            if len(path) >= 2:
-                key_paths.append({"method": "dag_longest_path", "patent_numbers": path})
-        elif path_allowed:
-            path_warning = "内部网络含环，未将任意破环结果包装为关键路径。"
         return GenericAnalysisResult(
             result_type="citation_network", data=key_patents,
-            summary=f"解析 {len(internal_edges)} 条内部边和 {len(external_edges)} 条外部未闭合边。",
+            summary=f"解析 {len(internal_edges)} 条内部边和 {external_count} 条外部未闭合边。",
             result_metadata={
-                "internal_edge_count": len(internal_edges), "external_edge_count": len(external_edges),
+                "internal_edge_count": len(internal_edges), "external_edge_count": external_count,
                 "edge_resolution_rate": audit["edge_resolution_rate"],
-                "node_participation_rate": round(sum(bool(refs) for refs in refs_by_patent.values()) / max(1, len(known)), 4),
+                "node_participation_rate": round(participants / max(1, known_count), 4),
                 "family_collapse_enabled": True, "family_coverage": storage.field_coverage("family_members"),
-                "technology_cycle_time_years_internal": round(compute_technology_cycle_time(graph.subgraph(known).copy()), 4),
+                "technology_cycle_time_years_internal": round(cycle, 4),
                 "bibliographic_coupling_pairs": [{"left": p[0], "right": p[1], "shared_references": n} for p, n in coupling.most_common(top_n)],
                 "co_citation_pairs": [{"left": p[0], "right": p[1], "co_cited_count": n} for p, n in co_citation.most_common(top_n)],
                 "self_citation_count": self_citations,
@@ -403,7 +521,7 @@ class CitationNetworkTool(Tool):
                     "citing_ipc_subclasses": [{"value": k, "count": v} for k, v in by_ipc.most_common(top_n)],
                 },
                 "key_paths": key_paths,
-                "key_path_conclusions_enabled": bool(key_paths), "analyzed_record_count": len(rows),
+                "key_path_conclusions_enabled": bool(key_paths), "analyzed_record_count": storage.record_count,
             },
             warnings=([] if path_allowed else ["开放网络门禁未通过；关键节点仅作内部描述，不输出关键路径或影响力结论。"]) + ([path_warning] if path_warning else []),
         )
@@ -517,9 +635,12 @@ class SearchStrategyAuditTool(Tool):
             key for key, relevant in labels.items()
             if relevant and key not in returned_union
         )
-        all_numbers = sorted(set(storage.get_columns(["patent_number"])["patent_number"].astype(str)) - returned_union)
-        rng = np.random.default_rng(42)
-        if random_audit_sample_size and all_numbers:
+        all_numbers = []
+        if random_audit_sample_size:
+            numbers = storage.get_columns(["patent_number"])["patent_number"].astype(str)
+            all_numbers = sorted(set(numbers) - returned_union)
+        if all_numbers:
+            rng = np.random.default_rng(42)
             positions = rng.choice(
                 len(all_numbers), size=min(random_audit_sample_size, len(all_numbers)),
                 replace=False,
@@ -579,15 +700,16 @@ class LegalStatusTool(Tool):
         return failures
 
     async def execute(self, storage, top_n=30):
-        df = storage.get_columns(["legal_status"])
-        statuses = df["legal_status"].fillna("").astype(str).str.strip().replace("", "unknown").value_counts()
+        statuses = Counter()
         events = Counter()
         upcoming_candidates = []
         jurisdictions = Counter()
         stale = 0
         now = datetime.now(timezone.utc)
         now_year = now.year
-        for row in _rows(storage, ["patent_number", "legal_status_as_of", "jurisdiction", "legal_events_json"]):
+        for row in _rows(storage, ["patent_number", "legal_status", "legal_status_as_of", "jurisdiction", "legal_events_json"]):
+            status = row.get("legal_status")
+            statuses["unknown" if pd.isna(status) else str(status).strip() or "unknown"] += 1
             jurisdiction = str(row.get("jurisdiction", "") or "unknown").strip().upper()
             jurisdictions[jurisdiction] += 1
             as_of_year = _year(row.get("legal_status_as_of"))
@@ -616,13 +738,13 @@ class LegalStatusTool(Tool):
                             "event_date": date_text,
                         })
         return GenericAnalysisResult(
-            result_type="legal_status", data=[{"status": key, "count": int(value)} for key, value in statuses.head(top_n).items()],
-            summary=f"统计 {len(df)} 件记录的来源时点法律状态。",
+            result_type="legal_status", data=[{"status": key, "count": int(value)} for key, value in statuses.most_common(top_n)],
+            summary=f"统计 {storage.record_count} 件记录的来源时点法律状态。",
             result_metadata={
                 "yearly_events": [{"year": year, "event_code": code, "count": count} for (year, code), count in sorted(events.items(), key=lambda item: str(item[0]))],
                 "upcoming_fee_or_expiry_event_candidates": upcoming_candidates,
                 "jurisdiction_composition": [{"jurisdiction": key, "count": value} for key, value in jurisdictions.most_common()],
-                "stale_record_count": stale, "analyzed_record_count": len(df),
+                "stale_record_count": stale, "analyzed_record_count": storage.record_count,
             },
             warnings=["法律状态仅代表来源 as_of 时点；跨局状态不可直接比较，不构成可实施、无侵权或权利有效意见。"],
         )
@@ -735,6 +857,9 @@ class ClaimElementsTool(Tool):
             raise ResourceLimitError("权利要求逐条输出超过 2000 件，请指定公开号或缩小范围")
         df = storage.lookup_numbers(wanted, columns) if wanted else storage.get_columns(columns)
         output = []
+        from engine.adapters.common import normalized_application_number
+        version_differences = []
+        grouped: defaultdict[str, list[dict]] = defaultdict(list)
         for _, row in df.iterrows():
             claims = _claim_items(row.get("claims_json"))
             rendered = []
@@ -764,16 +889,12 @@ class ClaimElementsTool(Tool):
                 "legal_status": str(row.get("legal_status", "") or ""),
                 "claims": rendered,
             })
-        version_differences = []
-        grouped: defaultdict[str, list[dict]] = defaultdict(list)
-        for _, row in df.iterrows():
-            from engine.adapters.common import normalized_application_number
             group_key = normalized_application_number(row.get("application_number", ""))
             if not group_key:
                 continue
             claim_hashes = [
                 hashlib.sha256(str(item.get("text", "")).encode()).hexdigest()
-                for item in _claim_items(row.get("claims_json"))
+                for item in claims
             ]
             grouped[group_key].append({
                 "patent_number": str(row.get("patent_number", "")),
