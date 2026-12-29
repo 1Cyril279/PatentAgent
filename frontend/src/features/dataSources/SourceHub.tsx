@@ -1309,15 +1309,15 @@ export function SourceHub({
   const [visited,setVisited] = useState(false);
   const [open, setOpen] = useState(false);
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+    <section className="page-panel p-4">
       <button
-        className="flex w-full items-center gap-3 text-left font-semibold text-slate-800"
+        className="flex w-full items-center gap-3 text-left text-[15px] font-semibold text-zinc-800"
         aria-expanded={open}
         onClick={() => { setVisited(true); setOpen(!open); }}
       >
-        <Database size={19} className="text-blue-600" />
+        <Database size={19} className="text-zinc-700" />
         {tr("专利数据源管理")}
-        <span className="ml-auto text-sm font-medium text-blue-600">
+        <span className="ml-auto text-sm font-medium text-zinc-700">
           {open ? <X size={18} /> : tr("管理与采集 →")}
         </span>
       </button>

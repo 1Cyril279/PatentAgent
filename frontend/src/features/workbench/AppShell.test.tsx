@@ -22,3 +22,20 @@ it("navigates between the five workbench areas and exposes status", () => {
   fireEvent.click(screen.getByRole("button", { name: "报告" }));
   expect(navigate).toHaveBeenCalledWith("reports");
 });
+
+it("keeps navigation and the active workspace when the sidebar collapses", () => {
+  const navigate = vi.fn();
+  render(<AppShell route="chat" onNavigate={navigate} backendOnline={true}
+    datasetLabel="" llmLabel="" taskRunning={false} context={<div>会话列表</div>}>
+    <textarea aria-label="草稿" defaultValue="保留草稿" />
+  </AppShell>);
+
+  fireEvent.click(screen.getByRole("button", { name: "收起侧栏" }));
+  expect(screen.queryByText("会话列表")).toBeNull();
+  expect(screen.getByRole("button", { name: "智能分析" }).getAttribute("aria-current")).toBe("page");
+  fireEvent.click(screen.getByRole("button", { name: "能力与工具" }));
+  expect(navigate).toHaveBeenCalledWith("capabilities");
+  fireEvent.click(screen.getByRole("button", { name: "展开侧栏" }));
+  expect(screen.getByText("会话列表")).toBeTruthy();
+  expect(screen.getByDisplayValue("保留草稿")).toBeTruthy();
+});

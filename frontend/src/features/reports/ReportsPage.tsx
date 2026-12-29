@@ -61,22 +61,50 @@ export function ReportsPage({ sessionName, activeSessionId, onError }: { session
       await refresh();
     } catch (error) { onError((error as Error).message); } finally { setCreating(false); }
   };
-  return <div className="h-full overflow-y-auto p-5 md:p-8"><div className="mx-auto max-w-5xl"><div className="flex flex-wrap items-start justify-between gap-4"><div className="min-w-0"><h1 className="text-2xl font-bold">{t("reports.title")}</h1><p className="mt-1 text-sm text-slate-500">{t("reports.subtitle")}</p></div>
-        <div className="flex flex-wrap min-w-0 gap-2">
-          <select aria-label={en ? "Report scope" : "报告范围"} className="max-w-full bg-white rounded-lg border px-2 text-sm"
+  return (
+    <div className="h-full overflow-y-auto p-4 sm:px-6 sm:py-5">
+      <div className="mx-auto max-w-[1200px]">
+        <h1 className="page-title">{t("reports.title")}</h1>
+        <p className="page-caption">{t("reports.subtitle")}</p>
+        <div className="my-5 flex flex-wrap gap-2 border-y border-zinc-200 py-3">
+          <select aria-label={en ? "Report scope" : "报告范围"} className="max-w-full bg-white rounded-lg border px-2 py-1.5 text-sm"
             disabled={creating || !activeSessionId} value={turns ? "one" : "all"}
             onChange={event => event.target.value === "one" ? void selectTurn() : clearSelection()}>
             <option value="all">{en ? "Entire session" : "整个会话"}</option>
             <option value="one">{en ? "One turn" : "指定轮次"}</option>
           </select>
-          {turns && <select aria-label={en ? "Analysis turn" : "分析轮次"} className="max-w-full w-64 bg-white rounded-lg border px-2 text-sm"
+          {turns && <select aria-label={en ? "Analysis turn" : "分析轮次"} className="max-w-full w-64 bg-white rounded-lg border px-2 py-1.5 text-sm"
             disabled={creating || !turns.length} value={turnId} onChange={event => setTurnId(event.target.value)}>
             {!turns.length && <option value="">{loading ? (en ? "Loading…" : "正在加载…") : (en ? "No turns" : "暂无轮次")}</option>}
             {turns.map(turn => <option key={turn.id} value={turn.id}>
               {new Date(turn.created_at).toLocaleString(locale)} · {turn.question || turn.id}
             </option>)}
           </select>}
-          <button onClick={create} disabled={creating || !activeSessionId || Boolean(turns && !turnId)} className="flex max-w-full shrink-0 items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{creating ? <Loader2 className="h-4 w-4" /> : <Plus className="h-4 w-4" />}{t("reports.create")}</button>
+          <button onClick={create} disabled={creating || !activeSessionId || Boolean(turns && !turnId)} className="primary-button sm:ml-auto">
+            {creating ? <Loader2 size={15} /> : <Plus size={15} />}{t("reports.create")}
+          </button>
         </div>
-      </div><div className="mt-6 space-y-3">{reports.map(report => <article key={report.id} className="flex flex-wrap items-center gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"><div className="rounded-xl bg-blue-50 p-3 text-blue-600"><FileText className="h-5 w-5" /></div><div className="min-w-0 flex-1"><h3 className="truncate font-semibold text-slate-800">{report.title}</h3><p className="mt-1 text-xs text-slate-400">{new Date(report.created_at).toLocaleString()} · {t("reports.sessionId", { id: report.session_id })}</p></div><a href={reportUrl(report.id)} target="_blank" rel="noreferrer" className="flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-600 hover:border-blue-200 hover:text-blue-700"><Download className="h-3.5 w-3.5" />{t("reports.open")}</a></article>)}{state==="loading" && <p role="status">{locale==="en-US"?"Loading…":"正在加载…"}</p>}{state==="failed" && <div role="alert" className="break-words text-rose-700">{failure} <button className="underline" onClick={refresh}>{locale==="en-US"?"Retry loading reports":"重新加载报告"}</button></div>}{state==="ready" && !reports.length && <div className="rounded-2xl border border-dashed border-slate-300 p-12 text-center text-sm text-slate-500">{t("reports.empty")}</div>}</div></div></div>;
+        {reports.map(report => (
+          <article key={report.id} className="flex flex-wrap items-center gap-3 border-b border-zinc-100 py-3">
+            <div className="rounded-lg bg-orange-50 p-2 text-orange-700"><FileText size={18} /></div>
+            <div className="min-w-0 flex-1">
+              <h2 title={report.title} className="truncate text-sm font-semibold">{report.title}</h2>
+              <p className="mt-1 break-all text-xs text-zinc-500">{new Date(report.created_at).toLocaleString(locale)} · {t("reports.sessionId", { id: report.session_id })}</p>
+            </div>
+            <a href={reportUrl(report.id)} target="_blank" rel="noreferrer" className="secondary-button">
+              <Download size={14} />{t("reports.open")}
+            </a>
+          </article>
+        ))}
+        {state === "loading" && <p role="status">{en ? "Loading…" : "正在加载…"}</p>}
+        {state === "failed" && <div role="alert" className="break-words text-rose-700">
+          {failure} <button className="underline" onClick={refresh}>{en ? "Retry loading reports" : "重新加载报告"}</button>
+        </div>}
+        {state === "ready" && !reports.length && <div className="rounded-xl bg-zinc-50 p-12 text-center text-sm text-zinc-600">
+          <FileText size={24} className="mx-auto mb-3 text-zinc-400" />
+          {t("reports.empty")}
+        </div>}
+      </div>
+    </div>
+  );
 }

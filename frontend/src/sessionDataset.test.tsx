@@ -143,3 +143,24 @@ it("bounds mounted messages while switching between older pages and the latest t
   expect(screen.queryByText("history-1")).toBeNull();
   expect(screen.getAllByText(/^history-\d+$/)).toHaveLength(80);
 });
+
+it("returns from saved history to the overview of an empty session", async () => {
+  const f = fixture();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    if (url.pathname === "/api/sessions/session_a") {
+      return response({
+        session: { id: "session_a", name: "Session A", dataset_version_id: "version_A" },
+        turns: [], tool_executions: [], messages: [{ id: 1, role: "user", content: "已保存的问题" }],
+      });
+    }
+    return f.defaultFetch(input, init);
+  }));
+  mount();
+  fireEvent.click(screen.getByRole("button", { name: "智能分析" }));
+  await screen.findByText("已保存的问题");
+  expect(screen.queryByText("专利分析概览")).toBeNull();
+  fireEvent.click(screen.getByText("Session B"));
+  await screen.findByText("专利分析概览");
+  expect(screen.queryByText("已保存的问题")).toBeNull();
+});

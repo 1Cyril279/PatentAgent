@@ -53,26 +53,26 @@ export function QuickToolsPanel({ tools, isStreaming, loadingTool, searchStatus,
 
   return (
     <aside className={className || "hidden lg:flex w-[280px] bg-white border-l border-slate-200 overflow-y-auto flex-col shrink-0"}>
-      <div className="p-5 sticky top-0 bg-white/80 backdrop-blur-md border-b border-slate-100 z-20">
-        <h2 className="text-sm font-bold text-slate-800 uppercase tracking-wider flex items-center gap-2">
+      <div className="p-4 lg:sticky lg:top-0 bg-white border-b border-slate-100 z-20">
+        <h2 className="text-sm font-semibold text-zinc-900 flex items-center gap-2">
           <Zap className="w-4 h-4 text-amber-500" /> {t("quick.title")}
         </h2>
         <p className="text-xs text-slate-500 mt-1">{t("quick.summary", { count: tools.length })}</p>
-        <p className="text-[10px] text-slate-400 mt-1">{t("quick.saved")}</p>
+        <p className="text-[11px] text-zinc-500 mt-1">{t("quick.saved")}</p>
         <button
           type="button"
           onClick={() => setSelectedTool("search_patents")}
-          className="mt-3 w-full rounded-lg border border-indigo-200 bg-indigo-50 p-2 text-left"
+          className="mt-3 w-full rounded-lg border border-zinc-200 bg-zinc-50 p-2 text-left"
         >
-          <span className="block text-xs font-semibold text-indigo-800">{t("quick.semanticTitle")}</span>
-          <span className="mt-0.5 block text-[10px] text-indigo-600">
+          <span className="block text-xs font-semibold text-zinc-800">{t("quick.semanticTitle")}</span>
+          <span className="mt-0.5 block text-[10px] text-zinc-600">
             {!searchStatus?.dependency_installed
               ? t("quick.dependencyMissing")
               : searchStatus.model_cached
                 ? t("quick.modelCached", { count: searchStatus.index_count })
                 : t("quick.modelReady", { size: searchStatus.download_size_mb })}
           </span>
-          <span className="mt-1 block text-[10px] text-indigo-500">{t("quick.semanticDescription")}</span>
+          <span className="mt-1 block text-[10px] text-zinc-500">{t("quick.semanticDescription")}</span>
         </button>
       </div>
       <div className="p-4 space-y-1">
@@ -97,7 +97,7 @@ export function QuickToolsPanel({ tools, isStreaming, loadingTool, searchStatus,
                 title={toolTitle}
                 className="w-full flex items-center gap-3 p-2.5 rounded-xl hover:bg-slate-50 text-slate-700 transition-all disabled:opacity-40 group"
               >
-                <div className="w-7 h-7 rounded-lg bg-indigo-50 flex items-center justify-center text-indigo-600 group-hover:bg-indigo-600 group-hover:text-white transition-colors">
+                <div className="w-7 h-7 rounded-lg bg-zinc-50 flex items-center justify-center text-zinc-600 group-hover:bg-zinc-900 group-hover:text-white transition-colors">
                   {loadingTool === tool.name ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Icon className="w-3.5 h-3.5" />}
                 </div>
                 <span className="min-w-0 flex-1 break-words text-left text-sm font-medium">{toolLabel(tool.name, locale)}</span>
@@ -113,7 +113,7 @@ export function QuickToolsPanel({ tools, isStreaming, loadingTool, searchStatus,
                       <span className="font-medium">{parameterLabel(name, locale)}{schema.required ? " *" : ""}</span>
                       <span className="mt-0.5 block text-[10px] leading-4 text-slate-400">{parameterHelp(name, schema, locale)}</span>
                       {name === "retrieval_mode" ? (
-                        <span className="mt-1 flex items-start gap-2 rounded border border-indigo-100 bg-white p-2">
+                        <span className="mt-1 flex items-start gap-2 rounded border border-zinc-100 bg-white p-2">
                           <input
                             type="checkbox"
                             checked={toolParams[name] === "multilingual_hybrid_beta"}
@@ -124,7 +124,7 @@ export function QuickToolsPanel({ tools, isStreaming, loadingTool, searchStatus,
                             className="mt-0.5"
                           />
                           <span>
-                            <span className="font-medium text-indigo-700">{t("quick.semanticMode")}</span>
+                            <span className="font-medium text-zinc-700">{t("quick.semanticMode")}</span>
                             <span className="block mt-0.5 text-[10px] text-slate-500">
                               {t("quick.semanticModeDescription")}
                             </span>
@@ -167,10 +167,10 @@ export function QuickToolsPanel({ tools, isStreaming, loadingTool, searchStatus,
                     </label>
                   ))}
                   {loadingTool === tool.name && toolParams.retrieval_mode === "multilingual_hybrid_beta" && (
-                    <div className="rounded border border-indigo-100 bg-white p-2" role="status">
-                      <div className="mb-1 text-[10px] text-indigo-700">{t("quick.downloadIndex")}</div>
-                      <div className="h-1.5 overflow-hidden rounded bg-indigo-100">
-                        <div className="h-full w-2/3 animate-pulse rounded bg-indigo-500" />
+                    <div className="rounded border border-zinc-100 bg-white p-2" role="status">
+                      <div className="mb-1 text-[10px] text-zinc-700">{t("quick.downloadIndex")}</div>
+                      <div className="h-1.5 overflow-hidden rounded bg-zinc-100">
+                        <div className="h-full w-2/3 animate-pulse rounded bg-zinc-500" />
                       </div>
                     </div>
                   )}
@@ -215,7 +215,7 @@ export function QuickToolsPanel({ tools, isStreaming, loadingTool, searchStatus,
                       !window.confirm(t("quick.semanticConfirm"))
                     ) return;
                     onRun(tool.name, params);
-                  }} className="w-full py-1.5 bg-indigo-600 text-white text-xs rounded disabled:opacity-40 disabled:cursor-not-allowed">
+                  }} className="w-full py-1.5 bg-zinc-900 text-white text-xs rounded disabled:opacity-40 disabled:cursor-not-allowed">
                     {t("quick.execute")}
                   </button>
                 </div>
