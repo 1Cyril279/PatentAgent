@@ -4,4 +4,4 @@ Legacy ``engine``, ``tools`` and ``agent`` packages remain import-compatible
 while application boundaries migrate here incrementally.
 """
 
-__version__ = "3.3.1"
+__version__ = "4.0.0"

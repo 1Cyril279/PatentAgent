@@ -7,7 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GUIDES = ("README.en.md", "CHANGELOG.md", "docs/data-source-hub.md",
           "docs/patent-data-integration-development.md", "README.md", "docs/data-source-capabilities.md", "docs/mentor-demo-guide.md",
           "docs/development/million-capacity-acceptance.md", "docs/development/million-capacity-audit.md",
-          "docs/releases/V3.4.0.md", "docs/development/reliability-and-release.md", ".github/branch-protection.md")
+          "docs/releases/V3.4.0.md", "docs/releases/V4.0.0.md", "docs/development/reliability-and-release.md",
+          "docs/integrations.md", "docs/mcp-quality.md", "windows/README.md", ".github/branch-protection.md")
 
 
 def main():

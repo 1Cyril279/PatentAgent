@@ -96,7 +96,17 @@ jobs:
         with:
           name: windows-installer
           path: release
+      # Publish 4.0 manually after verifying the macOS package alongside both CI artifacts.
+      - name: Retain the tested 4.0 archive
+        if: github.ref == 'refs/tags/V4.0.0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-source
+          path: release/PatentAgent-V4.0.0.tar.gz
+          if-no-files-found: error
+          compression-level: 0
       - uses: softprops/action-gh-release@v2
+        if: github.ref != 'refs/tags/V4.0.0'
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}

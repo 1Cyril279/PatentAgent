@@ -10,6 +10,8 @@
 
 ## Web 与语言模型
 
+PatentAgent 4.0 中，「智能分析」的新会话可切换看板与列表。点示例问题会填入草稿，发送时才开始模型对话。只运行单项分析时，可直接点「全部工具」进入「快捷工具」。窄屏从左上角菜单打开导航，选择「设置」管理模型。
+
 1. 在「设置」新建命名配置，选择供应商预设，填写模型和 Base URL。支持 `openai_chat`、`anthropic_messages` 和 `deepseek_chat` 三类协议，Ollama、vLLM、OpenRouter 和自定义兼容服务按其请求协议配置。
 2. 远程服务使用 HTTPS；本机 Ollama 或 vLLM 可以选择无鉴权。请求将发送到所选端点，使用自有数据前应核对服务提供方及会话中的材料。
 3. 「保存」写入配置。「测试连接」探测能力。「保存并连接」在普通文本、工具选择、工具结果回传和结构化输出探测通过后激活模型。能生成文本的端点也可能在工具探测环节失败。
@@ -44,7 +46,7 @@ MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py
 }
 ```
 
-使用 VS Code 项目配置时，文件位置为 `.vscode/mcp.json`，顶层键为 `servers`，在 `patent-agent` 内加上 `"type": "stdio"`。复用上面的命令、参数与输入目录。[证据矩阵](tool-evidence-matrix.md)列出共享的 26 个工具。V3.2 的 MCP 还提供 `compare_patents` 和 `export_analysis_report`，共 28 个工具。参阅[比较、报告和本地历史](mcp-quality.md)。
+使用 VS Code 项目配置时，文件位置为 `.vscode/mcp.json`，顶层键为 `servers`，在 `patent-agent` 内加上 `"type": "stdio"`。复用上面的命令、参数与输入目录。[证据矩阵](tool-evidence-matrix.md)列出共享的 26 个工具。4.0 的 MCP 还提供 `compare_patents` 和 `export_analysis_report`，共 28 个工具。参阅[比较、报告和本地历史](mcp-quality.md)。
 
 ### MCP HTTP
 

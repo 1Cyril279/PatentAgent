@@ -13,20 +13,27 @@
 
 ## 校验与升级
 
-先暂停订阅并退出服务，备份数据目录和会话库。macOS 安装版请备份整个 `~/Library/Application Support/PatentAgent/`，其中 `my_patents` 保存数据，`.patentagent` 保存会话及监测库。源码版请核对[数据与会话路径](../integrations.md)，默认会话库是 `.patentagent/sessions.db`。安装版不会自动迁移源码版的数据。
+先暂停订阅，将独立后台切回工作台，等待正在执行的任务完成，再退出服务。备份专利数据和会话库，安装版不会自动迁移源码版数据。
 
-在 [V3.4.0 发布页](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.4.0)下载 `PatentAgent-V3.4.0-macOS-arm64.pkg`、`PatentAgent-V3.4.0.tar.gz` 和 `PatentAgent-V3.4.0.sha256`，放在同一空目录，例如 `~/Downloads/PatentAgent-V3.4.0`。本版清单使用文件名，旧版含 `release/` 前缀的命令不适用。
+| 运行方式 | 备份范围 |
+|---|---|
+| macOS 安装版 | `~/Library/Application Support/PatentAgent/` 下的 `my_patents` 和 `.patentagent` |
+| Windows 安装版 | `%LOCALAPPDATA%\PatentAgent` 下的 `my_patents` 和 `.patentagent` |
+| 源码版 | 按[实际配置](../integrations.md)备份数据根目录和 SQLite，会话库默认为 `.patentagent/sessions.db` |
+
+在 [PatentAgent 4.0 发布页](https://github.com/1Cyril279/PatentAgent/releases/tag/V4.0.0)下载所需文件及 `PatentAgent-V4.0.0.sha256`。清单中每行依次为 SHA-256、两个空格、文件名。请在下载目录核对相应行，校验失败时停止安装。
+
+- **macOS · Apple Silicon** 运行 `shasum -a 256 PatentAgent-V4.0.0-macOS-arm64.pkg`。核对后双击 pkg，从「应用程序」打开 PatentAgent。退出应用会停止本地服务。安装包未签名、未公证，若系统阻止安装可使用源码版。
+- **Windows 10/11 · x64** 在 PowerShell 执行 `Get-FileHash .\PatentAgent-V4.0.0-win-x64.exe -Algorithm SHA256`。核对时忽略字母大小写。EXE 未签名，需要 .NET Framework 4.8。详见[安装版说明](../../windows/README.md)。
+- **源码版** 运行 `shasum -a 256 PatentAgent-V4.0.0.tar.gz`。核对后执行 `tar -xzf PatentAgent-V4.0.0.tar.gz`，进入 `PatentAgent` 目录按[快速开始](../../README.md#快速开始)安装依赖。这个附件带有 `frontend/dist`，GitHub 自动生成的源码归档仅含版本库内容。
+
+如果三项附件和校验清单都已下载到同一目录，可用一条命令检查全部文件。应有三行 `OK`。
 
 ```bash
-cd ~/Downloads/PatentAgent-V3.4.0
-shasum -a 256 -c PatentAgent-V3.4.0.sha256
+shasum -a 256 -c PatentAgent-V4.0.0.sha256
 ```
 
-两项都显示 OK 后再选择安装方式。校验失败时停止安装。
-
-- Apple Silicon 用户双击 pkg，从「应用程序」打开 PatentAgent，在浏览器使用工作台。退出应用会停止本地服务。安装包未签名、未公证，若 macOS 阻止安装，请使用源码安装。
-- 源码包附带前端构建产物。执行 `tar -xzf PatentAgent-V3.4.0.tar.gz`，进入解压目录按[快速开始](../../README.md#快速开始)安装依赖。先用备份副本检查数据版本绑定和报告。
-- Windows 安装包仍在 [V3.3.2 发布页](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.2)。
+升级后先用备份副本核对会话版本绑定、已有证据与报告。需要回退时保留原始数据目录和 SQLite 副本。
 
 ## 导入中断处理
 
@@ -57,6 +64,8 @@ uv run --frozen --extra mcp python scripts/smoke_offline.py
 - 定时或手动触发的 `scheduled-capacity` 会分别执行 1000、1 万、30 万、100 万条扩展样本和独立的百万条 `--relations` 样本，失败也会上传已有的 JSONL 阶段记录。见[复测方法与限制](million-capacity-acceptance.md)。
 - 仅 Markdown 或许可证改动时，性能 job 以原名记录跳过原因，浏览器 job 跳过。前端代码修改运行浏览器检查，前端锁文件同时触发性能基准。其他非文档改动、依赖锁、检索或存储修改、未知文件均运行浏览器与十万条基准。无法取得基线差异、定时或手动执行时运行两项完整检查。
 - 首次实施时记录 `git status --short`、`git diff --stat` 和 `git diff --cached --stat`。核对被入口引用的新源码和测试，逐项选择交付文件。从候选提交重新检出或使用 `git archive HEAD`。排除个人数据、数据库和本机开发缓存。
-- 发布负责人核对提交 SHA、完整质量门禁结果、制品 SHA-256 和浏览器记录。V3.4.0 由发布负责人在同一提交的 CI、[包内测试](million-capacity-acceptance.md)和归档验收通过后手动发布，标签已排除在旧版 Windows 自动发布流程之外。其他 `V*` 标签仍触发原流程，制品包含提交跟踪文件和前端构建产物。在全新目录解压，执行 README 的依赖安装、健康探测与浏览器验收；验收失败时 GitHub 发布步骤不会执行。[发布配置](../../.github/workflows/release.yml)
+- `V4.0.0` 的[发布工作流](../../.github/workflows/release.yml)会构建并解压验证 Windows x64 安装包，用前端构建产物和 `git archive` 生成应用归档，再在新目录内解压并运行离线浏览器验收。该标签只上传 `windows-installer` 和 `verified-source` 两项 Actions 构建产物，由发布负责人统一公开版本。`V3.4.0` 保留原有手动发布例外，其他标签沿用原流程。
+- macOS 安装包从同一提交的干净工作树构建。使用独立的生产依赖环境，执行 [macos/build.py](../../macos/build.py) 后，用 [macos/smoke.py](../../macos/smoke.py) 展开 pkg 并检查首页、趋势证据、重启和过期证据拒绝。
+- 核对两个 Actions 构建产物和 macOS 包的提交来源，在三个文件所在目录执行 `shasum -a 256 PatentAgent-V4.0.0-macOS-arm64.pkg PatentAgent-V4.0.0-win-x64.exe PatentAgent-V4.0.0.tar.gz > PatentAgent-V4.0.0.sha256`。将三个文件和清单上传至草稿，复核远端文件名、大小和摘要，再按[版本说明](../releases/V4.0.0.md)公开发布。
 - 发布记录列出候选 SHA、制品 SHA-256、实际运行命令、结果及未运行项。远端合并限制由仓库管理员设置。[分支保护现状](../../.github/branch-protection.md)
 - 需要回退时，停止当前服务，用此前已验收的应用归档和锁文件重新安装，再以原配置启动。保留原数据目录和 SQLite 副本，先在副本核对恢复与版本绑定。V3.3 新增 hub_ 表。请保留数据库和对应的数据目录副本，回退后核对未结算费用。

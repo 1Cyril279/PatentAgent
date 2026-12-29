@@ -12,23 +12,27 @@
 
 导入专利文件，选定数据版本，用 26 个分析工具研究趋势、竞争格局和技术主题。快捷分析可以离线运行。连接语言模型后，也可以用中文提问，在同一会话里查看工具参数、原始证据和报告。
 
-![PatentAgent 工作台内的 IPC 年度热力图。左侧显示已绑定 300 件文献，右侧按年份和 IPC 部列出标注次数。](docs/images/ipc-workspace.png)
+![PatentAgent 4.0 专利分析概览。会话绑定了 300 条合成记录，看板按检索与监测、技术分析、竞争与价值分组。](docs/images/overview.png)
 
-*图中是当前 Web 工作台。导入仓库的 [300 条合成 WoS 文献](tests/fixtures/wos_golden/synthetic_wos.txt)，运行「IPC 分类分布」，就能得到这张 2019–2024 年热力图。每格是该年度的分类标注次数，一篇文献可以有多个分类。*
+在「智能分析」新建会话，绑定[300 条合成 WoS 文献](tests/fixtures/wos_golden/synthetic_wos.txt)，就能看到图中的专利总量、IPC 部类和可用工具数。数字随数据版本变化，卡片底部的点阵仅作装饰。
+
+- **想直接算出结果**，点「全部工具」，在「快捷工具」选择分析方法，设置参数后点「执行」。无需连接语言模型。
+- **想用自然语言提问**，在「设置」连接模型，切换「看板」或「列表」选择示例问题。问题会填入输入框，编辑后再发送。
+- **想继续上次分析**，在左侧会话树选择历史会话。电脑上可用双箭头收起侧栏，手机上点左上角菜单打开导航抽屉。[查看图文说明](docs/mentor-demo-guide.md#认识工作台)
 
 ## 快速开始
 
-[下载 V3.4.0](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.4.0) · [校验并解压应用包](docs/development/reliability-and-release.md#校验与升级) · [更新日志](CHANGELOG.md)
+[下载 PatentAgent 4.0](https://github.com/1Cyril279/PatentAgent/releases/tag/V4.0.0) · [安装包校验和升级](docs/development/reliability-and-release.md#校验与升级) · [更新日志](CHANGELOG.md)
 
-**macOS（Apple Silicon）** 下载 V3.4.0 的 `PatentAgent-V3.4.0-macOS-arm64.pkg`，按[校验说明](docs/development/reliability-and-release.md#校验与升级)核对文件，再安装到「应用程序」。包内含运行环境，启动后自动打开浏览器。退出 PatentAgent 即停止服务。安装包未签名、未公证，系统可能阻止安装，此时可使用源码安装。
+升级前暂停订阅、退出后台和工作台，备份专利数据与会话库。下载所需文件及 [`PatentAgent-V4.0.0.sha256`](https://github.com/1Cyril279/PatentAgent/releases/download/V4.0.0/PatentAgent-V4.0.0.sha256)，核对 SHA-256 后安装。两个桌面安装包都内置运行环境，均未签名。
 
-V3.4.0 增加分批导入、分片检索和大数据集分析。百万条合成样本上验证了 20 万条内部引证和 10 万件共同申请。见[四项工具的适用条件与复测方法](docs/development/million-capacity-acceptance.md)。
+| 环境 | 下载和启动 |
+|---|---|
+| macOS · Apple Silicon | [下载安装包](https://github.com/1Cyril279/PatentAgent/releases/download/V4.0.0/PatentAgent-V4.0.0-macOS-arm64.pkg)，安装后从「应用程序」打开 PatentAgent。退出应用会停止本地服务。安装包未经公证，若系统阻止安装，可按下方步骤从源码启动。 |
+| Windows 10/11 · x64 | [下载安装包](https://github.com/1Cyril279/PatentAgent/releases/download/V4.0.0/PatentAgent-V4.0.0-win-x64.exe)，需要 .NET Framework 4.8。从桌面或开始菜单启动，使用期间保留启动窗口。详见[安装与更新](windows/README.md)。 |
+| 源码 | [下载含前端构建产物的源码包](https://github.com/1Cyril279/PatentAgent/releases/download/V4.0.0/PatentAgent-V4.0.0.tar.gz)，或使用 Git 克隆仓库。 |
 
-**Windows 10/11 x64** 本次没有更新安装包。可在 [V3.3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.2) 中查找以 `-win-x64.exe` 结尾的安装包。双击安装后，从桌面或开始菜单打开 PatentAgent。浏览器会自动打开工作台。使用期间请保留启动窗口，关闭它会停止本地服务。
-
-启动窗口每次打开都会检查 GitHub 稳定版。仅当目标版本提供 Windows 安装包时才可使用「一键更新并重启」。断网仍可使用本地功能。程序安装在 `%LOCALAPPDATA%\PatentAgent\app`，同级的 `my_patents` 和 `.patentagent` 保存专利数据与会话。安装版不会自动迁移源码版数据。[构建、发布与卸载说明](windows/README.md)
-
-**源码安装** 从旧版升级时，先停止服务，备份数据目录和 SQLite 会话库，再按下方命令重新安装依赖。
+**源码安装**
 
 准备 **Python 3.11–3.13、uv、Node.js 22.x（至少 22.13）或 20.x（至少 20.19）、npm、Bash 和 curl**。首次安装需要访问软件包源。以下命令适用于 Bash 环境，已下载源码包的用户从解压后的项目根目录执行第二段即可。
 
@@ -49,7 +53,7 @@ bash start.sh
 
 要回答“申请量有没有变化”，先决定**按哪种日期归年、按什么单位计数**。用这份只有三条文献的样例，可以手工核对整个过程。
 
-1. **上传。** 打开「数据集」，选择 [trend.jsonl](samples/offline/trend.jsonl)，填写数据集名称，保留自动识别，点「上传并导入」。导入完成后应有 3 条记录。
+1. **上传。** 打开「数据集」，手机上可点「本地导入」直达上传区。选择 [trend.jsonl](samples/offline/trend.jsonl)，填写数据集名称，保留自动识别，点「上传并导入」。导入完成后应有 3 条记录。
 2. **绑定版本。** 在「智能分析」中新建会话，回到「数据集」，在刚上传的卡片上点「绑定会话」。已显示「已绑定」即可继续。
 3. **生成图表。** 打开「能力与工具」，在快捷工具栏展开「公开趋势」，依次选择 **申请日期 / 申请 / 按年**。点「执行」，再点「回到聊天页面」。
 4. **核对证据。** 在图表卡中展开「按统计分组查看原始文献证据」，选择 2018，点「查看此分组证据」。你会看到同一个申请下有 `US-900000001-A1` 和 `US-900000001-B2` 两个公开号。
@@ -57,7 +61,7 @@ bash start.sh
 
 ![年度趋势复核实拍，列出 2018 和 2019 年三种计数单位、差值、方向、标识缺失和对应公开号。](docs/images/trend-review.png)
 
-需要保存结果时，在「报告」页点「生成当前会话报告」。逐步截图、公开号对照表和重传办法见[图文操作指南](docs/mentor-demo-guide.md)。
+需要保存结果时，在「报告」页选择「整个会话」或「指定轮次」，点「生成当前会话报告」。逐步截图、公开号对照表和重传办法见[图文操作指南](docs/mentor-demo-guide.md)。
 
 ## 从矩阵找回文献
 
@@ -87,11 +91,19 @@ bash start.sh
 
 可用程度随数据字段覆盖而变。在「能力与工具」查看当前数据适用的工具；开发者可从 `GET /api/tools` 读取运行时清单。每项工具的算法、数据门槛和解释限制集中在[算法证据矩阵](docs/tool-evidence-matrix.md)。
 
+### 看一张 IPC 年度热力图
+
+用上面的 300 条 WoS 合成记录运行「IPC 分类分布」，回到聊天页，点「适应窗格」。每格统计该年对应 IPC 部的标注次数，一篇文献可以有多个分类。
+
+![IPC 分类分布显示 2019–2024 年的年度标注次数。](docs/images/ipc-workspace.png)
+
+大文件可分批导入、分片检索。V3.4.0 的百万条合成样本包含 20 万条内部引证和 10 万件共同申请。见[四项工具的适用条件与复测方法](docs/development/million-capacity-acceptance.md)。
+
 ## 可以导入哪些数据
 
 在「数据集」或「设置」展开「专利数据源管理」，可以配置在线来源、测试样本、创建按号补全或批量任务、查看调用费用并发布数据集。默认不向外部接口发请求。详见[操作与部署说明](docs/data-source-hub.md)和[分阶段开发方案](docs/patent-data-integration-development.md)。
 
-![V3.3.1 本机数据检索预览。检索 demonstration，地区 US，最多 100 条，单次执行。](docs/images/source-hub.png)
+![4.0 本机数据检索预览。检索 demonstration，地区 US，最多 100 条，单次执行。](docs/images/source-hub.png)
 
 | 来源 | 使用方式 | 范围 |
 |---|---|---|
@@ -110,7 +122,7 @@ PatentAgent 已收录于 [Glama MCP 目录](https://glama.ai/mcp/servers/1Cyril2
 
 快捷工具适合已知分析问题。若要让 Agent 选择工具，在「设置」新增供应商配置，填写模型和端点，选择「保存并连接」。例如，绑定三条演示记录后提问「按申请日统计申请数，按年分组」，然后核对实际工具参数。使用远程供应商时，问题和用于回答的工具结果会经该服务处理；凭据保存在后端进程内存，重启后重新输入。
 
-V3.4.0 的 MCP 提供 **28 个工具**，包括 Web 和 Agent 共用的 26 个工具，以及新增的[专利比较和会话报告导出](docs/mcp-quality.md)。上述历史评级未覆盖这两个新增工具。stdio 模式可从项目根目录直接对仓库样例启动：
+PatentAgent 4.0 的 MCP 提供 **28 个工具**，包括 Web 和 Agent 共用的 26 个工具，以及 MCP 专用的[专利比较和会话报告导出](docs/mcp-quality.md)。上述历史评级未覆盖这两个新增工具。stdio 模式可从项目根目录直接对仓库样例启动：
 
 ```bash
 MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py

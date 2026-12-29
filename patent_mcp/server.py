@@ -25,6 +25,7 @@ from mcp.types import (
 )
 
 from tools.base import ResourceLimitError, tool_registry
+from patent_agent import __version__
 from patent_mcp.adapters import tool_to_mcp_tool, result_to_mcp_content, coerce_args
 from patent_mcp.data_loader import MCPDataStoreManager
 
@@ -58,7 +59,7 @@ def create_server(config, *, local_stdio=False):
     server = Server(
         name="patent-agent",
         lifespan=lifespan,
-        version="3.3.1",
+        version=__version__,
         instructions=(
             "PatentAgent exposes its runtime patent-analysis tool registry over MCP. "
             "Load patent data by setting "

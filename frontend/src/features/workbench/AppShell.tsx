@@ -105,7 +105,7 @@ export function AppShell({
       </div>
       <div className="border-t border-black/[.07] py-2">
         <a className="workspace-link" aria-label={t("footer.githubRepo")} title={t("footer.githubRepo")}
-          href="https://github.com/iStoryOfSpring/PatentAgent" target="_blank" rel="noopener noreferrer">
+          href="https://github.com/1Cyril279/PatentAgent" target="_blank" rel="noopener noreferrer">
           <Github size={17} />{!compact && t("footer.githubRepo")}
         </a>
         <div title={backendStatus} className="flex h-8 items-center gap-2 px-2 text-xs text-zinc-600">

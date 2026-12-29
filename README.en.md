@@ -12,21 +12,29 @@
 
 Import patent files, bind a dataset version to a session, and use 26 tools to study trends, competitors, and technology topics. Run analyses offline with Quick tools, or connect a language model to ask questions in natural language. The session records the tool parameters, supporting evidence, and results used in reports.
 
-![PatentAgent workbench with a bound dataset of 300 records and an annual IPC heatmap showing assignment counts by section.](docs/images/ipc-workspace.png)
+![PatentAgent 4.0 analysis overview with 300 synthetic records and a board for search, technology and competitive intelligence.](docs/images/overview-en.png)
 
-*To reproduce the 2019–2024 heatmap, import the [300 synthetic Web of Science records](tests/fixtures/wos_golden/synthetic_wos.txt) and run **IPC distribution**. Each cell counts IPC assignments for that year. One publication can have several classifications. The screenshots use the Chinese interface. Select **English** in the app's language menu to follow the steps below.*
+Start a new session in **Analysis** and bind the [300 synthetic Web of Science records](tests/fixtures/wos_golden/synthetic_wos.txt) to reproduce this overview. The counts reflect the dataset version bound to your session. The dots are decorative.
+
+- **Run a tool offline.** Open **All tools**, pick a method in **Quick tools**, set the parameters and click **Run**.
+- **Ask a question.** Connect a model in **Settings**. Choose **Board** or **List** and click a sample question to put it in the editor. You can change the wording before sending.
+- **Resume work.** Select a session in the sidebar to reopen its results. Use the double arrow to collapse the sidebar, or tap the top-left menu on a phone. [Mobile view](docs/images/mobile.png)
 
 ## Quick start
 
-[Download V3.4.0](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.4.0) · [Archive verification commands](docs/development/reliability-and-release.md#校验与升级) · [Changelog](CHANGELOG.md)
+[Download PatentAgent 4.0](https://github.com/1Cyril279/PatentAgent/releases/tag/V4.0.0) · [Upgrade and verification guide (Chinese)](docs/development/reliability-and-release.md#校验与升级) · [Changelog](CHANGELOG.md)
 
-**macOS (Apple Silicon)** Download `PatentAgent-V3.4.0-macOS-arm64.pkg`, verify the downloads, then install and open PatentAgent from Applications. The package includes the runtime. The workbench opens in your browser. Quit PatentAgent to stop the service. This unsigned, unnotarized package may be blocked by macOS. The source installation below remains available.
+Before upgrading, pause subscriptions, stop the background worker and quit the app. Back up your patent files and session database. Both desktop installers include a runtime and are unsigned.
 
-**Windows x64** The latest Windows installer is [V3.3.2](https://github.com/1Cyril279/PatentAgent/releases/tag/V3.3.2). V3.4.0 ships no Windows binary.
+| Platform | Download and startup |
+|---|---|
+| Apple Silicon Mac | [macOS installer](https://github.com/1Cyril279/PatentAgent/releases/download/V4.0.0/PatentAgent-V4.0.0-macOS-arm64.pkg). Open PatentAgent from Applications. Quit the app to stop the local server. The package is unnotarized. If macOS blocks it, use the source installation below. |
+| Windows 10/11 x64 | [Windows installer](https://github.com/1Cyril279/PatentAgent/releases/download/V4.0.0/PatentAgent-V4.0.0-win-x64.exe). Requires .NET Framework 4.8. Start from the desktop or Start menu and leave the launcher open while working. |
+| Source | [Application archive with the built frontend](https://github.com/1Cyril279/PatentAgent/releases/download/V4.0.0/PatentAgent-V4.0.0.tar.gz), or clone the repository. |
 
-V3.4.0 supports batched imports and sharded retrieval. A one-million-record synthetic fixture exercised 200,000 internal citations and 100,000 joint applications. The compact graph requires unique publication numbers and at most one distinct target per record. See the [capacity report](docs/development/million-capacity-acceptance.md) for limits and reproduction steps.
+Compare the hash for your download with its entry in the [SHA-256 manifest](https://github.com/1Cyril279/PatentAgent/releases/download/V4.0.0/PatentAgent-V4.0.0.sha256). Use `shasum -a 256 PatentAgent-V4.0.0-macOS-arm64.pkg` on macOS or `Get-FileHash .\PatentAgent-V4.0.0-win-x64.exe -Algorithm SHA256` in PowerShell. Stop if the values differ.
 
-**Source installation** Before upgrading, stop the services and back up the data directory and SQLite session database. Reinstall dependencies as shown below.
+**Source installation**
 
 Install **Python 3.11–3.13, uv, Node.js 22.x (22.13 or later) or 20.x (20.19 or later), npm, Bash, and curl**. Initial setup needs access to package registries. If you downloaded a source archive, skip the clone step and run the second block from the extracted project root.
 
@@ -47,7 +55,7 @@ Once the launcher reports that PatentAgent is running, open the address printed 
 
 To see how filing activity changed, choose the date that determines each record's year and the unit to count. This three-record example is small enough to check by hand.
 
-1. **Import the sample.** Open **Datasets**, select [trend.jsonl](samples/offline/trend.jsonl), name the dataset, leave **Auto-detect (recommended)** selected, and click **Upload and import**. The dataset should contain three records.
+1. **Import the sample.** Open **Datasets**. On a phone, tap **Import** to jump to the upload form. Select [trend.jsonl](samples/offline/trend.jsonl), name the dataset, leave **Auto-detect (recommended)** selected, and click **Upload and import**. The dataset should contain three records.
 2. **Bind the version.** Open **Analysis**, click **New session**, and go back to **Datasets**. Click **Bind session** on the dataset you just imported. Its card should say **Bound**.
 3. **Run the analysis.** Open **Capabilities & Tools**. Under **Quick tools**, expand **Publication trend** and select **Filing date**, **Applications**, and **Yearly**. Click **Run**, then **Return to chat**.
 4. **Inspect the evidence.** On the chart card, expand **Inspect publications counted in each bin**, select **2018**, and click **Load bin evidence**. The same application has two publication numbers, `US-900000001-A1` and `US-900000001-B2`.
@@ -55,7 +63,7 @@ To see how filing activity changed, choose the date that determines each record'
 
 ![Annual trend audit comparing three counting units across 2018 and 2019, with changes, directions, missing identifiers, and publication-level evidence.](docs/images/trend-review.png)
 
-To save the results, open **Reports** and click **Generate report for current session**. The walkthrough includes screenshots, a publication-number cross-reference, and upload recovery steps. [Illustrated walkthrough (Chinese)](docs/mentor-demo-guide.md)
+To save the results, open **Reports**, select **Entire session** or **One turn**, and click **Generate report for current session**. The walkthrough includes screenshots, a publication-number cross-reference, and upload recovery steps. [Illustrated walkthrough (Chinese)](docs/mentor-demo-guide.md)
 
 ## Review a zero in the matrix
 
@@ -87,13 +95,21 @@ Tool availability depends on field coverage in the bound dataset. **Capabilities
 
 In search results, patent details, and chart evidence, supported publication numbers can open in Google Patents. When you click the link, the browser sends the publication number to Google. Results depend on Google Patents' coverage.
 
+### Read the annual IPC heatmap
+
+With the 300 synthetic records bound, run **IPC distribution** and return to chat. Each cell counts IPC assignments for one year. A publication can have several classifications. The walkthrough screenshots use the Chinese interface.
+
+![Annual IPC heatmap showing assignment counts by section for 2019–2024.](docs/images/ipc-workspace.png)
+
+Batched imports and sharded retrieval support larger datasets. The V3.4.0 capacity study used one million synthetic records with 200,000 internal citations and 100,000 joint applications. See the [capacity report](docs/development/million-capacity-acceptance.md) for the graph constraints and reproduction steps.
+
 ## Supported data sources
 
-Open **专利数据源管理** under Datasets or Settings to configure a source, verify a known sample and review the request budget before collecting data. V3.3 adds local search, SerpApi, BigQuery, PatSnap D009, REST and MCP connectors alongside EPO OPS. External coverage and fees require account verification. Scheduled runs store results locally. Publish a completed run to create an analysis dataset.
+Open **Patent data sources** under Datasets or Settings to configure a source, verify a known sample and review the request budget before collecting data. The workbench supports local search, SerpApi, BigQuery, PatSnap D009, REST and MCP connectors alongside EPO OPS. External coverage and fees require account verification. Scheduled runs store results locally. Publish a completed run to create an analysis dataset.
 
-![V3.3.1 local search preview in Chinese. The query is demonstration, limited to US records and 100 results for a single run.](docs/images/source-hub.png)
+![PatentAgent 4.0 local search preview in Chinese. The query is demonstration, limited to US records and 100 results for a single run.](docs/images/source-hub.png)
 
-Before upgrading, pause subscriptions, switch back to embedded mode, stop the server and back up the data directory and SQLite database. See the [data source guide](docs/data-source-hub.md) for credential handling, limits and recovery.
+See the [data source guide](docs/data-source-hub.md) for credential handling, limits and recovery.
 
 | Source | How to use it | Scope |
 | --- | --- | --- |
@@ -112,7 +128,7 @@ The [Glama MCP directory](https://glama.ai/mcp/servers/1Cyril279/PatentAgent) li
 
 To let the agent choose tools based on a question, add a provider in **Settings**, enter the model and endpoint, then select **Save and connect**. With the trend sample bound, ask *Count applications by filing year* and check the actual tool parameters. A remote provider processes the question and the tool results used to answer it. Credentials stay in backend process memory and need to be entered again after a restart.
 
-V3.4.0 exposes **28 MCP tools**. Alongside the 26 tools shared with the web interface and agent, clients can [compare patents and export session reports](docs/mcp-quality.md). The November assessment predates these two additions. From the project root, start the stdio server with the bundled sample dataset.
+PatentAgent 4.0 exposes **28 MCP tools**. Alongside the 26 tools shared with the web interface and agent, clients can [compare patents and export session reports](docs/mcp-quality.md). The November assessment predates these two additions. From the project root, start the stdio server with the bundled sample dataset.
 
 ```bash
 MCP_INPUT_DIR=./samples/offline uv run --frozen --extra mcp python mcp_server.py

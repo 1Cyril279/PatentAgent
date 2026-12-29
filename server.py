@@ -42,6 +42,7 @@ from models.provider_profile import (
     ProviderProfileCreate,
     ProviderProfileUpdate,
 )
+from patent_agent import __version__
 from patent_agent.infrastructure import AppContainer, AppSettings
 from patent_agent.infrastructure.observability import (
     RequestGuardMiddleware, TraceMiddleware, configure_json_logging,
@@ -158,7 +159,7 @@ async def lifespan(fastapi_app: FastAPI):
 
 
 app = FastAPI(
-    title="PatentAgent API", version="3.3",
+    title="PatentAgent API", version=__version__,
     description="可追溯的专利分析、流式 Agent 对话与报告导出",
     lifespan=lifespan,
 )
@@ -885,7 +886,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     factory-created app does not share the singleton's mutable runtime state.
     """
     candidate = FastAPI(
-        title="PatentAgent API", version="3.3",
+        title="PatentAgent API", version=__version__,
         description="可追溯的专利分析、流式 Agent 对话与报告导出",
         lifespan=lifespan,
     )

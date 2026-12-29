@@ -1,5 +1,14 @@
 # PatentAgent 更新日志
 
+## V4.0.0 — 2026-12-29
+
+- 「智能分析」的新会话显示专利总量、IPC 部类和可用工具数。九类分析能力可按看板或列表浏览，点击示例问题后可在输入框中修改。
+- 左侧导航和会话树合并。展开侧栏可切换会话、查看当前数据集，收起后给图表留出更多宽度。手机端增加导航抽屉和长页面快捷入口。
+- 统一数据集、能力与工具、报告和设置页面，更新中英文首页及离线演示截图。Web 和 Agent 仍共用 26 个工具，MCP 仍提供 28 个工具。
+- 同步 Python 包、API、MCP 与前端版本号，提供 Windows x64、macOS Apple Silicon 安装包和含预构建前端的源码包。
+
+[版本说明](docs/releases/V4.0.0.md) · [安装与校验](docs/development/reliability-and-release.md#校验与升级) · [图文指南](docs/mentor-demo-guide.md)
+
 ## V3.4.0 — 2026-12-21
 
 - 增加 Apple Silicon 版 macOS 安装包和原生启动器。Windows 安装包仍为 V3.3.2。

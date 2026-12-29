@@ -36,14 +36,14 @@
 
 |编号与依据|问题与验收建议|定位|
 |---|---|---|
-|17 实测|未填日期时预览读作“US · 至 · 1 个分片”。显示“日期不限”，单边填写时写清起日包含、截止日不含。见[修复后实拍图](../images/source-hub.png)。|features/dataSources/SourceHub.tsx 975–976|
+|17 实测|未填日期时预览读作“US · 至 · 1 个分片”。显示“日期不限”，单边填写时写清起日包含、截止日不含。见[修复后实拍图](https://github.com/1Cyril279/PatentAgent/blob/V3.3.1/docs/images/source-hub.png)。|features/dataSources/SourceHub.tsx 975–976|
 |18 实测|同页上下两套采集入口。上方确认本机任务时下方仍出现将外发的 EPO 查询。区分独立任务，在确认按钮附近明确本次仅调用哪些来源。|features/datasets/DatasetsPage.tsx 93–94|
 |19 代码|会话改名、删除仅悬停显现。触屏难以发现，键盘聚焦也可能透明。增加焦点可见样式、触屏常显菜单和带会话名的读屏标签。|App.tsx 633|
 |20 代码|运行时停止按钮只有旋转图标，读屏标签却是“本轮分析已停止”。改用停止图标及“停止分析”，完成后才播报结果。|App.tsx 653、i18n/index.tsx 115|
 |21 代码|窄屏会话抽屉选择后未自动关闭，遮挡新内容；没有 Escape 处理和焦点管理。选中后关闭并恢复焦点，支持键盘退出。|features/workbench/AppShell.tsx 24、约 98|
 |22 代码|切为英文后来源管理仍用中文，中文证据分组的读屏名称固定为 Evidence bin。将两处纳入语言字典，覆盖确认和错误信息。|features/dataSources/SourceHub.tsx、components/ExecutionEvidence.tsx 53|
 |23 代码|报告列表初始值为空，加载中和加载失败都可能显示没有报告；同日生成的标题只带日期。分离加载、失败、空库状态，标题加入会话名与时间。|features/reports/ReportsPage.tsx 9–21|
-|24 实测|年度证据展开后直接显示整段来源 JSON，翻页按钮紧挨且禁用态不明显。优先展示来源、文件和日期，把原文放入可复制的折叠区，翻页显示范围。见[修复后年度证据](../images/year-evidence.png)。|components/ExecutionEvidence.tsx 64–75|
+|24 实测|年度证据展开后直接显示整段来源 JSON，翻页按钮紧挨且禁用态不明显。优先展示来源、文件和日期，把原文放入可复制的折叠区，翻页显示范围。见[修复后年度证据](https://github.com/1Cyril279/PatentAgent/blob/V3.3.1/docs/images/year-evidence.png)。|components/ExecutionEvidence.tsx 64–75|
 
 ## 修复记录与验证范围
 
