@@ -60,7 +60,7 @@ export function QuickToolReturnPrompt({
         <button
           type="button"
           onClick={onReturnToChat}
-          className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-700"
+          className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-2 text-xs font-medium text-white hover:bg-zinc-700"
         >
           {t("quick.returnChat")}
           <ArrowRight className="h-3.5 w-3.5" />

@@ -51,11 +51,11 @@ export const MessageBubble = memo(function MessageBubble({ message, onRetry, onR
   ];
 
   return (
-    <div className={`flex gap-4 p-4 ${isUser ? "bg-transparent" : "bg-white rounded-xl shadow-sm border border-slate-100"}`}>
-      <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
-        isUser ? "bg-indigo-100 text-indigo-600" :
+    <div className={`flex gap-2 p-3 sm:gap-4 sm:p-4 ${isUser ? "bg-zinc-50 rounded-xl" : "bg-white rounded-xl border border-zinc-200"}`}>
+      <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+        isUser ? "bg-zinc-200 text-zinc-700" :
         isSystem ? "bg-emerald-100 text-emerald-600" :
-        "bg-blue-600 text-white"
+        "bg-zinc-900 text-white"
       }`}>
         {isUser ? <User className="w-5 h-5" /> :
          isSystem ? <Bot className="w-5 h-5" /> :
@@ -65,27 +65,27 @@ export const MessageBubble = memo(function MessageBubble({ message, onRetry, onR
         <div className="font-semibold text-sm text-slate-800 mb-1 flex items-center gap-2">
           {isUser ? t("message.user") : isSystem ? t("message.system") : t("message.assistant")}
           {message.intent && (
-            <span className="text-[10px] bg-blue-50 text-blue-600 px-2 py-0.5 rounded-full border border-blue-100 font-normal">
+            <span className="text-[10px] bg-zinc-50 text-zinc-600 px-2 py-0.5 rounded-full border border-zinc-100 font-normal">
               {intentLabel(message.intent, locale)}
             </span>
           )}
         </div>
 
         {streamStatus && (
-          <div className="mb-3 flex items-center gap-2 text-xs text-blue-600">
+          <div className="mb-3 flex items-center gap-2 text-xs text-zinc-600">
             <Loader2 className="w-3.5 h-3.5 animate-spin" />{streamStatus}
           </div>
         )}
 
         {message.plan?.steps?.length ? (
-          <div className="mb-3 rounded-xl border border-blue-100 bg-blue-50/60 p-3">
-            <div className="mb-2 flex items-center justify-between text-xs font-semibold text-blue-800">
+          <div className="mb-3 rounded-xl border border-zinc-100 bg-zinc-50/60 p-3">
+            <div className="mb-2 flex items-center justify-between text-xs font-semibold text-zinc-800">
               <span className="flex items-center gap-1.5"><ListChecks className="h-3.5 w-3.5" />{t("message.analysisPlan")}</span>
-              {typeof message.plan.costWeight === "number" && <span className="font-normal text-blue-500" title={t("message.planCostTitle")}>{t("message.planCost", { value: message.plan.costWeight })}</span>}
+              {typeof message.plan.costWeight === "number" && <span className="font-normal text-zinc-500" title={t("message.planCostTitle")}>{t("message.planCost", { value: message.plan.costWeight })}</span>}
             </div>
             <div className="flex flex-wrap gap-1.5">
               {message.plan.steps.map((step, index) => (
-                <span key={index} className="rounded-full border border-blue-100 bg-white px-2.5 py-1 text-[11px] text-slate-600">
+                <span key={index} className="rounded-full border border-zinc-100 bg-white px-2.5 py-1 text-[11px] text-slate-600">
                   {index + 1}. {toolOrTextLabel(step.tool || step.name || step.description || t("message.analysisStep"), locale)}
                 </span>
               ))}
@@ -121,7 +121,7 @@ export const MessageBubble = memo(function MessageBubble({ message, onRetry, onR
 
         {message.canResynthesize && message.turnId && onResynthesize && (
           <button onClick={() => onResynthesize(message.turnId!)}
-            className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-xs text-blue-700 hover:bg-blue-100">
+            className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 bg-zinc-50 text-xs text-zinc-700 hover:bg-zinc-100">
             <RefreshCw className="w-3.5 h-3.5" /> {t("message.retrySummary")}
           </button>
         )}
@@ -131,10 +131,10 @@ export const MessageBubble = memo(function MessageBubble({ message, onRetry, onR
             {followupQuestions.map(question => (
               <button key={question}
                 onClick={() => onFollowup(question, message.clarification?.turnId)}
-                className="px-3 py-1.5 rounded-full border border-slate-200 bg-slate-50 text-xs text-slate-600 hover:border-blue-300 hover:text-blue-700">
+                className="px-3 py-1.5 rounded-full border border-slate-200 bg-slate-50 text-xs text-slate-600 hover:border-zinc-300 hover:text-zinc-700">
                 {question}
                 {message.followupSuggestions?.find(item => item.text === question)?.requires_new_tools && (
-            <span className="ml-1 text-[10px] text-blue-500">{t("message.needsNewAnalysis")}</span>
+            <span className="ml-1 text-[10px] text-zinc-500">{t("message.needsNewAnalysis")}</span>
                 )}
               </button>
             ))}

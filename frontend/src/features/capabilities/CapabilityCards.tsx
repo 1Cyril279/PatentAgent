@@ -1,4 +1,4 @@
-import { Activity, Network, Route, Search, Sparkles, Target } from "lucide-react";
+import { ArrowUpRight, Activity, Network, Route, Search, Sparkles, Target } from "lucide-react";
 import type { CapabilityDefinition } from "../../types";
 import { useI18n, type TranslationKey } from "../../i18n";
 
@@ -43,14 +43,15 @@ const CAPABILITY_KEYS: Record<string, { name: TranslationKey; description: Trans
   },
 };
 
-export function CapabilityCards({ capabilities, onPrompt, compact = false }: {
+export function CapabilityCards({ capabilities, onPrompt, compact = false, list = false }: {
   capabilities: CapabilityDefinition[];
   onPrompt: (prompt: string) => void;
   compact?: boolean;
+  list?: boolean;
 }) {
   const { t } = useI18n();
   return (
-    <div className={`grid gap-3 ${compact ? "md:grid-cols-3" : "md:grid-cols-2 xl:grid-cols-3"}`}>
+    <div className={compact ? "grid grid-cols-1 gap-1.5" : "grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 2xl:grid-cols-3"}>
       {capabilities.map(item => {
         const Icon = ICONS[item.icon as keyof typeof ICONS] || Sparkles;
         const translation = CAPABILITY_KEYS[item.id];
@@ -59,27 +60,37 @@ export function CapabilityCards({ capabilities, onPrompt, compact = false }: {
           : item.availability === "partial"
             ? "bg-amber-50 text-amber-700"
             : "bg-slate-100 text-slate-500";
+        const reasons = item.tools.filter(tool => !tool.available).map(tool => tool.reason).filter(Boolean);
+        const partialHint = compact && item.availability === "partial"
+          ? [t("capability.partial"), ...reasons].join(" · ") : undefined;
         return (
-          <article key={item.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md">
-            <div className="flex items-start justify-between gap-3">
-              <div className="rounded-xl bg-blue-50 p-2 text-blue-700"><Icon className="h-5 w-5" /></div>
-              <span className={`rounded-full px-2 py-1 text-[10px] ${tone}`}>
-                {t("capability.available", { available: item.available_tool_count, total: item.tool_count })}
-              </span>
+          <article key={item.id} className={`min-w-0 rounded-xl border border-zinc-200 bg-white ${compact ? "px-3 pb-1.5 pt-2" : "p-3"} ${list ? "sm:grid sm:grid-cols-2 sm:items-center sm:gap-4" : ""}`}>
+            <div>
+              <div className="flex items-center justify-between gap-2 text-zinc-500">
+                <Icon size={16} />
+                <span title={partialHint} className={`rounded px-1.5 py-0.5 text-[11px] ${tone}`}>
+                  {t("capability.available", { available: item.available_tool_count, total: item.tool_count })}
+                  {partialHint && <span className="sr-only"> · {partialHint}</span>}
+                </span>
+              </div>
+              <h4 className="mt-1 break-words text-[15px] font-semibold text-zinc-900">{translation ? t(translation.name) : item.name}</h4>
+              {!compact && <p className="mt-1 break-words text-xs leading-5 text-zinc-600">{translation ? t(translation.description) : item.description}</p>}
+              {item.availability !== "available" && !partialHint && (
+                <p className="mt-1 truncate text-[11px] text-amber-700" title={reasons.join("；")}>
+                  {item.availability === "partial" ? t("capability.partial") : t("capability.unavailable")}
+                </p>
+              )}
             </div>
-            <h3 className="mt-3 min-w-0 break-words font-semibold text-slate-800">{translation ? t(translation.name) : item.name}</h3>
-            <p className="mt-1 min-h-10 break-words text-xs leading-5 text-slate-500">{translation ? t(translation.description) : item.description}</p>
-            <div className="mt-3 space-y-1.5">
+            <div className={`mt-2 border-t border-zinc-100 ${list ? "sm:mt-0 sm:border-t-0 sm:pt-0" : ""}`}>
               {item.prompts.slice(0, compact ? 1 : 2).map((prompt, index) => {
                 const displayPrompt = translation?.prompts[index] ? t(translation.prompts[index]) : prompt;
-                return <button key={prompt} onClick={() => onPrompt(displayPrompt)} className="block w-full min-w-0 break-words rounded-lg bg-slate-50 px-2.5 py-2 text-left text-xs text-slate-600 hover:bg-blue-50 hover:text-blue-700" title={displayPrompt}>{displayPrompt}</button>;
+                return <button key={prompt} onClick={() => onPrompt(displayPrompt)}
+                  className="flex w-full items-center justify-between gap-2 rounded-md px-0.5 py-1.5 text-left text-xs leading-5 text-zinc-600 hover:bg-zinc-100 hover:text-black"
+                  title={displayPrompt}>
+                  <span className="break-words">{displayPrompt}</span><ArrowUpRight className="shrink-0" size={14} />
+                </button>;
               })}
             </div>
-            {item.availability !== "available" && (
-              <p className="mt-2 truncate text-[10px] text-amber-600" title={item.tools.filter(tool => !tool.available).map(tool => tool.reason).join("；")}>
-                {item.availability === "partial" ? t("capability.partial") : t("capability.unavailable")}
-              </p>
-            )}
           </article>
         );
       })}

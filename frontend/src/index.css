@@ -15,6 +15,18 @@ body,
 }
 
 @layer components {
+  .page-title {
+    @apply text-xl font-semibold tracking-tight text-zinc-950;
+  }
+
+  .page-caption {
+    @apply mt-1 text-[13px] leading-5 text-zinc-600;
+  }
+
+  .page-panel {
+    @apply rounded-[14px] border border-zinc-200 bg-white;
+  }
+
   .field-label {
     @apply block text-xs font-medium text-slate-600;
   }
@@ -32,10 +44,10 @@ body,
   }
 
   .primary-button {
-    @apply inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed;
+    @apply inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-zinc-900 text-white hover:bg-zinc-700 disabled:opacity-50 disabled:cursor-not-allowed;
   }
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .group:not(:hover):not(:focus-within) .session-action { opacity: 0; }
+  .session-branch:not(:hover):not(:focus-within) .session-action { width: 0; overflow: hidden; }
 }

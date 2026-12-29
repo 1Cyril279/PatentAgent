@@ -1,3 +1,5 @@
+import { LayoutGrid, Wrench } from "lucide-react";
+import { SectionLinks } from "../workbench/SectionLinks";
 import type { CapabilityDefinition, SearchCapabilityStatus, Tool } from "../../types";
 import { CapabilityCards } from "./CapabilityCards";
 import { QuickToolsPanel } from "../tools/QuickToolsPanel";
@@ -12,21 +14,25 @@ export function CapabilitiesPage({ capabilities, tools, searchStatus, loadingToo
   onPrompt: (prompt: string) => void;
   onRun: (tool: string, params?: Record<string, unknown>) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-7xl px-5 pt-5 md:px-8 md:pt-8">
+      <div className="mx-auto max-w-[1200px] px-4 pt-4 sm:px-6 sm:pt-5">
         <div>
-          <h1 className="text-2xl font-bold">{t("capabilities.title")}</h1>
-          <p className="mt-1 text-sm text-slate-500">{t("capabilities.subtitle")}</p>
+          <h1 className="page-title">{t("capabilities.title")}</h1>
+          <p className="page-caption">{t("capabilities.subtitle")}</p>
         </div>
-        <div className="mt-6 grid gap-8 lg:grid-cols-[minmax(0,1fr)_minmax(280px,360px)] lg:items-start">
-          <div className="order-last min-w-0 lg:order-first">
+        <SectionLinks items={[
+          { id: "quick-tools", label: t("quick.title"), icon: Wrench },
+          { id: "prompt-library", label: locale === "en-US" ? "Capabilities" : "分析能力", icon: LayoutGrid },
+        ]} />
+        <div className="mt-5 grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(280px,360px)] lg:items-start">
+          <div id="prompt-library" tabIndex={-1} className="scroll-mt-14 order-last min-w-0 lg:order-first">
             <CapabilityCards capabilities={capabilities} onPrompt={onPrompt} />
           </div>
-          <div className="order-first min-w-0 lg:sticky lg:top-0 lg:order-last">
+          <div id="quick-tools" tabIndex={-1} className="scroll-mt-14 order-first min-w-0 lg:sticky lg:top-0 lg:order-last">
             <QuickToolsPanel
-              className="flex w-full flex-col rounded-2xl border border-slate-200 bg-white shadow-sm lg:max-h-[calc(100dvh-9rem)] lg:overflow-y-auto"
+              className="flex w-full flex-col page-panel lg:max-h-[calc(100dvh-9rem)] lg:overflow-y-auto"
               tools={tools}
               isStreaming={isStreaming}
               loadingTool={loadingTool}

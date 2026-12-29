@@ -1,6 +1,6 @@
 .source-hub {
   font-size: 14px;
-  color: #334155;
+  color: #3f3f46;
   overflow-wrap: anywhere;
 }
 .source-hub nav,
@@ -14,7 +14,7 @@
 }
 .source-hub article,
 .source-hub nav {
-  border-bottom: 1px solid #e2e8f0;
+  border-bottom: 1px solid #e4e4e7;
   padding-bottom: 12px;
 }
 .source-hub article {
@@ -28,7 +28,7 @@
 .source-hub select,
 .source-hub button,
 .source-hub .hub-upload {
-  border: 1px solid #cbd5e1;
+  border: 1px solid #d4d4d8;
   padding: 7px 11px;
   border-radius: 8px;
   background: white;
@@ -44,14 +44,14 @@
 }
 .source-hub button:hover,
 .source-hub button[aria-pressed="true"] {
-  background: #eff6ff;
-  color: #1d4ed8;
-  border-color: #bfdbfe;
+  background: #f4f4f5;
+  color: #18181b;
+  border-color: #d4d4d8;
 }
 .source-hub button.primary {
-  background: #1d4ed8;
+  background: #18181b;
   color: white;
-  border-color: #1d4ed8;
+  border-color: #18181b;
 }
 .source-hub button:disabled {
   opacity: 0.45;
@@ -106,13 +106,13 @@
   overflow: auto;
 }
 .source-hub pre {
-  background: #f8fafc;
+  background: #fafafa;
   padding: 12px;
   white-space: pre-wrap;
 }
 .source-hub .hub-result {
   padding: 10px 16px;
-  background: #f8fafc;
+  background: #fafafa;
   border-radius: 12px;
   max-height: 440px;
   overflow: auto;
@@ -120,7 +120,7 @@
 .source-hub summary {
   cursor: pointer;
   padding: 7px 0;
-  color: #1e40af;
+  color: #3f3f46;
 }
 .source-hub progress {
   width: 100%;
